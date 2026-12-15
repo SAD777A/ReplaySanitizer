@@ -1,0 +1,51 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <LangVersion>14</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <Deterministic>true</Deterministic>
+
+    <BuildRegion Condition="'$(BuildRegion)' == ''">CN</BuildRegion>
+    <OutputPath>bin/$(BuildRegion)/$(Configuration)/</OutputPath>
+    <IntermediateOutputPath>obj/$(BuildRegion)/$(Configuration)/</IntermediateOutputPath>
+
+    <AssemblyName>ReplaySanitizer</AssemblyName>
+    <RootNamespace>ReplaySanitizer</RootNamespace>
+    <Version>0.2.0.0</Version>
+    <AssemblyVersion>0.2.0.0</AssemblyVersion>
+    <InformationalVersion>0.2.0.0-$(BuildRegion)</InformationalVersion>
+    <Product>ReplaySanitizer</Product>
+    <Authors>1010</Authors>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\ReplaySanitizer.Core\ReplaySanitizer.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="Dalamud"><HintPath>$(DalamudLibPath)/Dalamud.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Dalamud.Bindings.ImGui"><HintPath>$(DalamudLibPath)/Dalamud.Bindings.ImGui.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Dalamud.Bindings.ImPlot"><HintPath>$(DalamudLibPath)/Dalamud.Bindings.ImPlot.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="FFXIVClientStructs"><HintPath>$(DalamudLibPath)/FFXIVClientStructs.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="InteropGenerator.Runtime"><HintPath>$(DalamudLibPath)/InteropGenerator.Runtime.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <AssemblyMetadata Include="BuildRegion" Value="$(BuildRegion)" />
+    <None Include="ReplaySanitizer.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <Target Name="CheckHost" BeforeTargets="BeforeBuild">
+    <Error Condition="!Exists('$(DalamudLibPath)/Dalamud.dll')" Text="DalamudLibPath must point to the target region Hooks\dev directory (use build.ps1)." />
+  </Target>
+</Project>

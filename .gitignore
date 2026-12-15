@@ -1,0 +1,32 @@
+# 严禁提交任何录像文件与附带元数据（含真实玩家身份信息）
+*.dat
+*.dat.json
+*.dat.old
+*.bak
+*.zip
+
+# 本地测试与临时产物
+outputs/
+tmp/
+samples/
+.scratch/
+dist/
+bin/
+obj/
+*.user
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
