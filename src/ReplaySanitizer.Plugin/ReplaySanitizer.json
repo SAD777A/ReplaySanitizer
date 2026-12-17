@@ -2,12 +2,12 @@
   "Author": "1010",
   "Name": "ReplaySanitizer",
   "InternalName": "ReplaySanitizer",
-  "AssemblyVersion": "0.2.0.0",
+  "AssemblyVersion": "0.3.0.0",
   "DalamudApiLevel": 15,
   "ApplicableVersion": "any",
   "RepoUrl": "https://github.com/SAD777A/ReplaySanitizer",
   "Punchline": "离线脱敏 ARR 8 人高难录像里的玩家身份，方便安全分享。",
-  "Description": "选择一份 A Realm Recorded 8 人本录像，查看隐私体检并一键脱敏输出新的 .dat。纯 C# 原生离线处理，不联网、不注入游戏内存、不修改原文件，回扫发现任何残留时安全中止不写出文件。",
+  "Description": "选择 A Realm Recorded 8 人本录像（支持勾选批量处理），查看隐私体检并一键脱敏输出新的 .dat。纯 C# 原生离线处理，不联网、不注入游戏内存、不修改原文件，回扫发现任何残留时安全中止不写出文件。",
   "Tags": [ "replay", "privacy", "arr" ],
   "CategoryTags": [ "utility" ]
 }

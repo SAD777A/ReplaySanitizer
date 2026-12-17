@@ -573,6 +573,144 @@ public sealed class ReplaySanitizerCoreTests
         }
     }
 
+    [Fact]
+    public void Classify_UsesHeaderLocalCid_NotJustFileName()
+    {
+        var players = MakePlayers();
+        var original = MakeReplay(players);
+        var (sanitized, _) = ReplaySanitizerEngine.Sanitize(original, new SanitizeOptions(JobLook: true, KeepRace: true));
+        var (debugOut, _) = ReplaySanitizerEngine.Sanitize(original, new SanitizeOptions(KeepCid: true));
+
+        Assert.Equal(ReplayFileKind.Original, ReplayLibrary.Classify("O8S 2026.12.13.dat", original));
+        Assert.Equal(ReplayFileKind.MisleadingName, ReplayLibrary.Classify("sanitized_12345678_share.dat", original));
+        Assert.Equal(ReplayFileKind.Sanitized, ReplayLibrary.Classify("sanitized_12345678_share.dat", sanitized));
+        Assert.Equal(ReplayFileKind.Sanitized, ReplayLibrary.Classify("renamed.dat", sanitized));
+        Assert.Equal(ReplayFileKind.DebugOutput, ReplayLibrary.Classify("sanitized_12345678_share_debug.dat", debugOut));
+        Assert.Equal(ReplayFileKind.NotReplay, ReplayLibrary.Classify("x.dat", new byte[ReplayFormat.HeaderSize]));
+        Assert.Equal(ReplayFileKind.NotReplay, ReplayLibrary.Classify("x.dat", original.AsSpan(0, 16)));
+        Assert.Equal((ushort)295, ReplayLibrary.ReadContentId(original));
+        Assert.Equal((ushort)0, ReplayLibrary.ReadContentId(new byte[ReplayFormat.HeaderSize]));
+
+        var tmpDir = Path.Combine(Path.GetTempPath(), "rsan_test_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            File.WriteAllBytes(Path.Combine(tmpDir, "a.dat"), original);
+            File.WriteAllBytes(Path.Combine(tmpDir, "sanitized_feedface_share.dat"), original);
+            File.WriteAllBytes(Path.Combine(tmpDir, "b.dat"), sanitized);
+            File.WriteAllBytes(Path.Combine(tmpDir, "junk.dat"), new byte[] { 1, 2, 3 });
+            var files = ReplayLibrary.Scan([tmpDir]).Files.ToDictionary(f => f.Name);
+            Assert.Equal(ReplayFileKind.Original, files["a.dat"].Kind);
+            Assert.True(files["a.dat"].IsProcessable);
+            Assert.Equal((ushort)295, files["a.dat"].ContentId);
+            Assert.Equal(ReplayFileKind.MisleadingName, files["sanitized_feedface_share.dat"].Kind);
+            Assert.True(files["sanitized_feedface_share.dat"].IsProcessable);
+            Assert.Equal(ReplayFileKind.Sanitized, files["b.dat"].Kind);
+            Assert.False(files["b.dat"].IsProcessable);
+            Assert.Equal(ReplayFileKind.NotReplay, files["junk.dat"].Kind);
+            Assert.False(files["junk.dat"].IsProcessable);
+        }
+        finally
+        {
+            Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void OutputName_CarriesDutyLabel_AndSanitizesIt()
+    {
+        Assert.Equal(
+            "sanitized_欧米茄零式时空狭缝 德尔塔幻境4_share_3fa91c07.dat",
+            ReplayLibrary.OutputName("3fa91c07", "share", false, ReplayLibrary.DutyLabel(295, "欧米茄零式时空狭缝 德尔塔幻境4")));
+        Assert.Equal("sanitized_cfc295_anon_3fa91c07_debug.dat", ReplayLibrary.OutputName("3fa91c07", "anon", true, ReplayLibrary.DutyLabel(295, null)));
+        Assert.Equal("sanitized_share_3fa91c07.dat", ReplayLibrary.OutputName("3fa91c07", "share", false, ReplayLibrary.DutyLabel(0, "  ")));
+        Assert.Equal("sanitized_3fa91c07_share.dat", ReplayLibrary.LegacyOutputName("3fa91c07", "share", false));
+
+        Assert.Equal("a_b_c d", ReplayLibrary.SanitizeFileLabel("a:b/c\t  d"));
+        Assert.Equal("Name", ReplayLibrary.SanitizeFileLabel(" ..Name.. "));
+        Assert.Equal(48, ReplayLibrary.SanitizeFileLabel(new string('字', 80)).Length);
+        foreach (var c in Path.GetInvalidFileNameChars())
+            Assert.DoesNotContain(c, ReplayLibrary.OutputName("3fa91c07", "share", false, ReplayLibrary.DutyLabel(1, $"x{c}y")));
+    }
+
+    [Fact]
+    public void Batch_ProcessOne_IsolatesFailures_SkipsExisting_AndHonorsCancel()
+    {
+        var players = MakePlayers();
+        var original = MakeReplay(players);
+        var (alreadySanitized, _) = ReplaySanitizerEngine.Sanitize(original, new SanitizeOptions(JobLook: true, KeepRace: true));
+
+        var tmpDir = Path.Combine(Path.GetTempPath(), "rsan_test_" + Guid.NewGuid().ToString("N"));
+        var outDir = Path.Combine(tmpDir, "out");
+        Directory.CreateDirectory(outDir);
+        try
+        {
+            var good = Path.Combine(tmpDir, "good.dat");
+            var broken = Path.Combine(tmpDir, "broken.dat");
+            var done = Path.Combine(tmpDir, "done.dat");
+            File.WriteAllBytes(good, original);
+            File.WriteAllBytes(broken, original.AsSpan(0, ReplayFormat.HeaderSize + 4).ToArray());
+            File.WriteAllBytes(done, alreadySanitized);
+
+            string? Duty(ushort id) => id == 295 ? "测试副本" : null;
+            var ct = System.Threading.CancellationToken.None;
+
+            var ok = ReplayBatch.ProcessOne(good, "share", outDir, Duty, ct);
+            Assert.Equal(BatchItemStatus.Done, ok.Status);
+            Assert.StartsWith("sanitized_测试副本_share_", ok.OutputFileName);
+            var written = File.ReadAllBytes(Path.Combine(outDir, ok.OutputFileName!));
+            Assert.Equal(original.Length, written.Length);
+            Assert.Equal(ReplayFileKind.Sanitized, ReplayLibrary.Classify(ok.OutputFileName!, written));
+            foreach (var p in players)
+                AssertAbsent(written, p.Name, ReplayFormat.Q8(p.Cid), ReplayFormat.Q8(p.Account));
+
+            // 再跑一次：同名输出已存在 → 跳过且不覆盖
+            var again = ReplayBatch.ProcessOne(good, "share", outDir, Duty, ct);
+            Assert.Equal(BatchItemStatus.Skipped, again.Status);
+            Assert.Equal("exists", again.Code);
+            Assert.Equal(written, File.ReadAllBytes(Path.Combine(outDir, ok.OutputFileName!)));
+
+            // 旧版命名的输出也视为已存在
+            var hash8 = ReplayLibrary.ReadSnapshot(good).Hash8;
+            File.WriteAllBytes(Path.Combine(outDir, ReplayLibrary.LegacyOutputName(hash8, "anon", false)), [1]);
+            Assert.Equal("exists", ReplayBatch.ProcessOne(good, "anon", outDir, Duty, ct).Code);
+
+            var bad = ReplayBatch.ProcessOne(broken, "share", outDir, Duty, ct);
+            Assert.Equal(BatchItemStatus.Failed, bad.Status);
+            Assert.Null(bad.OutputPath);
+
+            var skip = ReplayBatch.ProcessOne(done, "share", outDir, Duty, ct);
+            Assert.Equal(BatchItemStatus.Skipped, skip.Status);
+            Assert.Equal("already_sanitized", skip.Code);
+
+            var idOnly = ReplayBatch.ProcessOne(good, "idonly", outDir, Duty, ct);
+            Assert.Equal(BatchItemStatus.Failed, idOnly.Status);
+            Assert.Equal("invalid_args", idOnly.Code);
+
+            using var cts = new System.Threading.CancellationTokenSource();
+            cts.Cancel();
+            var before = Directory.GetFiles(outDir).Length;
+            var cancelled = ReplayBatch.ProcessOne(good, "anon", Path.Combine(tmpDir), Duty, cts.Token);
+            Assert.Equal(BatchItemStatus.Cancelled, cancelled.Status);
+            Assert.Equal(before, Directory.GetFiles(outDir).Length);
+            Assert.Empty(Directory.GetFiles(tmpDir, "sanitized_*"));
+
+            // 安全文案里不出现路径或原始姓名
+            foreach (var r in new[] { ok, again, bad, skip, idOnly, cancelled })
+            {
+                Assert.DoesNotContain(tmpDir, r.Message, StringComparison.OrdinalIgnoreCase);
+                foreach (var p in players)
+                    Assert.DoesNotContain(Encoding.UTF8.GetString(p.Name), r.Message, StringComparison.Ordinal);
+            }
+
+            Assert.Empty(Directory.GetFiles(outDir, ".rsan_tmp_*"));
+        }
+        finally
+        {
+            Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
     private static string FindRepoRoot()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);

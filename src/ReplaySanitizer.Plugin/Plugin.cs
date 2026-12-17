@@ -15,6 +15,7 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IDalamudPluginInterface PluginInterface { get; private set; } = null!;
     [PluginService] internal static ICommandManager CommandManager { get; private set; } = null!;
     [PluginService] internal static IPluginLog Log { get; private set; } = null!;
+    [PluginService] internal static IDataManager DataManager { get; private set; } = null!;
 
     private readonly WindowSystem windowSystem = new("ReplaySanitizer");
     private readonly MainWindow mainWindow;
@@ -25,6 +26,7 @@ public sealed class Plugin : IDalamudPlugin
         this.Config.Normalize();
 
         this.GamePaths = new GamePathProvider();
+        this.DutyNames = new DutyNameResolver(DataManager);
         this.mainWindow = new MainWindow(this);
         this.windowSystem.AddWindow(this.mainWindow);
 
@@ -41,6 +43,8 @@ public sealed class Plugin : IDalamudPlugin
     public Configuration Config { get; }
 
     public GamePathProvider GamePaths { get; }
+
+    public DutyNameResolver DutyNames { get; }
 
     public void SaveConfig()
     {

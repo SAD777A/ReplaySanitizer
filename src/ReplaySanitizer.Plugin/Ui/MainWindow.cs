@@ -18,10 +18,11 @@ using ReplaySanitizer.Core;
 namespace ReplaySanitizer.Ui;
 
 /// <summary>
-/// 主窗口：左栏选录像，右栏 ② 隐私体检 → ③ 脱敏程度 → ④ 输出位置，底部状态操作栏放预检与开始脱敏。
+/// 主窗口：左栏选录像（点行预览、勾选入批量队列），右栏单份为 ② 隐私体检 → ③ 脱敏程度 → ④ 输出位置，
+/// 勾选后切到批量面板（见 MainWindow.Batch.cs），底部状态操作栏放预检、开始脱敏或批量操作。
 /// 纯 C# 托管引擎，全部文件 I/O、扫盘、体检、目标路径探测与脱敏均在后台线程执行，ImGui Draw 严格零 I/O。
 /// </summary>
-public sealed class MainWindow : Window, IDisposable
+public sealed partial class MainWindow : Window, IDisposable
 {
     private static readonly (string Tag, string Name, string Desc)[] Presets =
     [
@@ -78,8 +79,12 @@ public sealed class MainWindow : Window, IDisposable
     private string folderFilter = ReplayLibrary.AllFolders;
     private string manualPath = string.Empty;
     private string? manualError;
-    private Task<(string RawPath, ReplayFileEntry? Entry)>? manualAddTask;
+    private Task<ReplayFileEntry?[]>? manualAddTask;
+    private bool manualAddAutoCheck;
     private ReplayFileEntry? selected;
+
+    // 批量勾选集合：键为规范化路径（忽略大小写），切换筛选不清空
+    private readonly HashSet<string> checkedPaths = new(StringComparer.OrdinalIgnoreCase);
 
     // 选中录像的单一不可变快照与体检结果
     private CancellationTokenSource? inspectCts;
@@ -168,6 +173,7 @@ public sealed class MainWindow : Window, IDisposable
         this.CollectInspect();
         this.CollectProbe();
         this.CollectRun();
+        this.CollectBatch();
         this.EnsureOutputProbeUpToDate();
     }
 
@@ -180,6 +186,7 @@ public sealed class MainWindow : Window, IDisposable
         CancelAndDispose(ref this.inspectCts);
         CancelAndDispose(ref this.probeCts);
         CancelAndDispose(ref this.runCts);
+        this.DisposeBatch();
         this.lifetimeCts.Cancel();
         this.lifetimeCts.Dispose();
     }
@@ -203,7 +210,9 @@ public sealed class MainWindow : Window, IDisposable
         {
             if (right)
             {
-                if (this.result != null)
+                if (this.ShowBatchPanel)
+                    this.DrawBatchPanel();
+                else if (this.result != null)
                     this.DrawResult();
                 else
                     this.DrawSettings();
@@ -213,10 +222,16 @@ public sealed class MainWindow : Window, IDisposable
         using (var bar = ImRaii.Child("##bar", new Vector2(0, barHeight), true, ImGuiWindowFlags.NoScrollbar))
         {
             if (bar)
-                this.DrawActionBar();
+            {
+                if (this.ShowBatchPanel)
+                    this.DrawBatchActionBar();
+                else
+                    this.DrawActionBar();
+            }
         }
 
         ImGui.EndGroup();
+        this.DrawBatchConfirmPopup();
         this.fileDialog.Draw();
     }
 
@@ -259,6 +274,7 @@ public sealed class MainWindow : Window, IDisposable
         this.scannedFiles = res.Files;
         this.scanRoots = res.Roots;
         this.scanWarnings = res.Warnings;
+        this.PruneCheckedPaths();
 
         if (this.selected != null)
         {
@@ -269,13 +285,22 @@ public sealed class MainWindow : Window, IDisposable
         }
     }
 
-    private void StartManualAdd(string rawPath)
+    private bool ManualAddPending => this.manualAddTask is { IsCompleted: false };
+
+    /// <summary>后台解析一个或多个手动路径；一次只允许一个任务在跑，避免互相覆盖。</summary>
+    private void StartManualAdd(IReadOnlyList<string> rawPaths, bool autoCheck)
     {
-        var trimmed = rawPath.Trim().Trim('"');
-        if (string.IsNullOrEmpty(trimmed))
+        if (this.ManualAddPending)
+            return;
+        var trimmed = rawPaths
+            .Select(r => r.Trim().Trim('"'))
+            .Where(r => r.Length > 0)
+            .ToArray();
+        if (trimmed.Length == 0)
             return;
         this.manualError = null;
-        this.manualAddTask = Task.Run(() => (trimmed, ReplayLibrary.FromManualPath(trimmed)));
+        this.manualAddAutoCheck = autoCheck;
+        this.manualAddTask = Task.Run(() => trimmed.Select(ReplayLibrary.FromManualPath).ToArray());
     }
 
     private void CollectManualAdd()
@@ -285,23 +310,43 @@ public sealed class MainWindow : Window, IDisposable
         this.manualAddTask = null;
         if (task.IsCanceled || task.IsFaulted)
         {
-            this.manualError = "无法读取这个 .dat 文件";
+            this.manualError = "无法读取所选 .dat 文件";
             return;
         }
 
-        var (_, entry) = task.Result;
-        if (entry == null)
+        var results = task.Result;
+        var added = new List<ReplayFileEntry>(results.Length);
+        foreach (var entry in results)
         {
-            this.manualError = "找不到有效的 .dat 文件";
+            if (entry == null)
+                continue;
+            this.manualFiles.RemoveAll(f =>
+                string.Equals(f.NormalizedPath, entry.NormalizedPath, StringComparison.OrdinalIgnoreCase));
+            this.manualFiles.Add(entry);
+            added.Add(entry);
+        }
+
+        var invalid = results.Length - added.Count;
+        this.manualError = invalid == 0
+            ? null
+            : results.Length == 1 ? "找不到有效的 .dat 文件" : $"{invalid} 个路径不是有效的 .dat 文件，已忽略";
+        if (added.Count == 0)
+            return;
+
+        this.manualPath = string.Empty;
+        if (added.Count == 1 && !this.manualAddAutoCheck)
+        {
+            this.Select(added[0]);
             return;
         }
 
-        this.manualError = null;
-        this.manualFiles.RemoveAll(f =>
-            string.Equals(f.NormalizedPath, entry.NormalizedPath, StringComparison.OrdinalIgnoreCase));
-        this.manualFiles.Add(entry);
-        this.manualPath = string.Empty;
-        this.Select(entry);
+        // 多选导入：可处理的直接勾选进批量队列
+        if (this.IsBatchRunning)
+            return;
+        foreach (var e in added.Where(e => e.IsProcessable))
+            this.checkedPaths.Add(e.NormalizedPath);
+        if (this.checkedPaths.Count > 0)
+            this.OpenBatchPanel();
     }
 
     private void StartInspect(ReplayFileEntry file)
@@ -399,7 +444,8 @@ public sealed class MainWindow : Window, IDisposable
         var folder = this.Config.OutputToFolder
             ? this.Config.TargetFolder.Trim()
             : Path.GetDirectoryName(this.selected.FullPath) ?? string.Empty;
-        return $"{this.loadedSnapshot.Hash8}|{this.CurrentPreset}|{this.AnyDebug}|{this.Config.OutputToFolder}|{folder}";
+        var contentId = this.checkup?.Header.ContentId ?? 0;
+        return $"{this.loadedSnapshot.Hash8}|{contentId}|{this.CurrentPreset}|{this.AnyDebug}|{this.Config.OutputToFolder}|{folder}";
     }
 
     private void EnsureOutputProbeUpToDate()
@@ -424,6 +470,8 @@ public sealed class MainWindow : Window, IDisposable
         var hash8 = this.loadedSnapshot!.Hash8;
         var preset = this.CurrentPreset;
         var debug = this.AnyDebug;
+        var contentId = this.checkup?.Header.ContentId ?? 0;
+        var duties = this.plugin.DutyNames;
         var folder = this.Config.OutputToFolder
             ? this.Config.TargetFolder.Trim()
             : Path.GetDirectoryName(this.selected!.FullPath) ?? string.Empty;
@@ -447,17 +495,9 @@ public sealed class MainWindow : Window, IDisposable
             if (!dirExists)
                 return new OutputProbeState(key, null, false, false, "输出文件夹不存在");
 
-            var dst = Path.Combine(folder, ReplayLibrary.OutputName(hash8, preset, debug));
-            var exists = false;
-            try
-            {
-                exists = File.Exists(dst);
-            }
-            catch (Exception)
-            {
-                exists = false;
-            }
-
+            var label = ReplayLibrary.DutyLabel(contentId, duties.Get(contentId));
+            var dst = Path.Combine(folder, ReplayLibrary.OutputName(hash8, preset, debug, label));
+            var exists = ReplayLibrary.OutputExists(folder, hash8, preset, debug, label);
             return new OutputProbeState(key, dst, true, exists, null);
         }, ct);
     }
@@ -476,7 +516,7 @@ public sealed class MainWindow : Window, IDisposable
 
     private void StartRun(bool dryRun)
     {
-        if (this.IsRunning || this.selected == null || this.loadedSnapshot == null || this.probeState?.DestinationPath == null)
+        if (this.IsRunning || this.IsBatchRunning || this.selected == null || this.loadedSnapshot == null || this.probeState?.DestinationPath == null)
             return;
         if (!this.TryBuildOpcodeOverrides(out var ops) || !this.TryParseTimestamp(out var ts))
             return;
@@ -605,29 +645,70 @@ public sealed class MainWindow : Window, IDisposable
 
     // ------------------------------------------------------------------ 左栏
 
+    private static readonly string[] ListViews = ["原始录像", "已脱敏", "全部"];
+    private static readonly string[] TimeFilters = ["全部时间", "今天", "近 7 天"];
+
+    /// <summary>自动扫描与手动添加的全部条目（未去重）。</summary>
+    private IEnumerable<ReplayFileEntry> AllEntries() => this.scannedFiles.Concat(this.manualFiles);
+
+    private bool MatchesView(ReplayFileEntry f) => this.Config.ListView switch
+    {
+        0 => f.Kind is ReplayFileKind.Original or ReplayFileKind.MisleadingName,
+        1 => f.Kind is ReplayFileKind.Sanitized or ReplayFileKind.DebugOutput,
+        _ => true,
+    };
+
+    private bool MatchesTime(ReplayFileEntry f)
+    {
+        var today = DateTime.Today;
+        return this.Config.TimeFilter switch
+        {
+            1 => f.Modified >= today,
+            2 => f.Modified >= today.AddDays(-6),
+            _ => true,
+        };
+    }
+
+    /// <summary>先按视图、来源、时间、文件名筛选，再按规范化路径去重，避免自动扫描条目挡住「手动添加」筛选。</summary>
     private List<ReplayFileEntry> BuildVisibleFiles()
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var list = new List<ReplayFileEntry>(this.scannedFiles.Length + this.manualFiles.Count);
-
-        void TryInclude(ReplayFileEntry f)
+        foreach (var f in this.AllEntries())
         {
-            if (!seen.Add(f.NormalizedPath))
-                return;
-            if (!this.Config.ShowSanitizedFiles && f.Kind != ReplayFileKind.Original)
-                return;
+            if (!this.MatchesView(f) || !this.MatchesTime(f))
+                continue;
             if (this.folderFilter != ReplayLibrary.AllFolders && f.FolderLabel != this.folderFilter)
-                return;
+                continue;
             if (this.search.Length > 0 && !f.Name.Contains(this.search, StringComparison.OrdinalIgnoreCase))
-                return;
-            list.Add(f);
+                continue;
+            if (seen.Add(f.NormalizedPath))
+                list.Add(f);
         }
 
-        foreach (var f in this.scannedFiles)
-            TryInclude(f);
-        foreach (var f in this.manualFiles)
-            TryInclude(f);
+        list.Sort((a, b) => b.Modified.CompareTo(a.Modified));
         return list;
+    }
+
+    private void DrawListViewTabs(float scale)
+    {
+        var width = (ImGui.GetContentRegionAvail().X - (8 * scale)) / ListViews.Length;
+        for (var i = 0; i < ListViews.Length; i++)
+        {
+            if (i > 0)
+                ImGui.SameLine(0, 4 * scale);
+            var active = this.Config.ListView == i;
+            using (ImRaii.PushColor(ImGuiCol.Button, active ? Theme.Selected : Theme.CardBg)
+                       .Push(ImGuiCol.ButtonHovered, active ? Theme.Selected : Theme.HeaderHovered)
+                       .Push(ImGuiCol.Text, active ? Theme.Accent : Theme.Text))
+            {
+                if (ImGui.Button(ListViews[i] + "##view" + i, new Vector2(width, 0)) && !active)
+                {
+                    this.Config.ListView = i;
+                    this.plugin.SaveConfig();
+                }
+            }
+        }
     }
 
     private void DrawLeft()
@@ -662,14 +743,26 @@ public sealed class MainWindow : Window, IDisposable
                 this.StartScan();
         }
 
-        ImGui.SetNextItemWidth(-1);
-        ImGui.InputTextWithHint("##search", "搜索文件名", ref this.search, 128);
+        this.DrawListViewTabs(scale);
 
-        var showSanitized = this.Config.ShowSanitizedFiles;
-        if (ImGui.Checkbox("显示已脱敏/排错输出（sanitized_*.dat）", ref showSanitized))
+        var timeWidth = ImGui.CalcTextSize("全部时间").X + ImGui.GetFrameHeight() + (16 * scale);
+        ImGui.SetNextItemWidth(-(timeWidth + (8 * scale)));
+        ImGui.InputTextWithHint("##search", "搜索文件名", ref this.search, 128);
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(timeWidth);
+        using (var timeCombo = ImRaii.Combo("##time", TimeFilters[this.Config.TimeFilter]))
         {
-            this.Config.ShowSanitizedFiles = showSanitized;
-            this.plugin.SaveConfig();
+            if (timeCombo)
+            {
+                for (var i = 0; i < TimeFilters.Length; i++)
+                {
+                    if (ImGui.Selectable(TimeFilters[i], i == this.Config.TimeFilter) && i != this.Config.TimeFilter)
+                    {
+                        this.Config.TimeFilter = i;
+                        this.plugin.SaveConfig();
+                    }
+                }
+            }
         }
 
         if (ImGui.TreeNode("录像根目录设置（国服/国际服自动探测）"))
@@ -730,30 +823,36 @@ public sealed class MainWindow : Window, IDisposable
                 ImGui.TextColored(Theme.Warn, w);
         }
 
-        var listHeight = ImGui.GetContentRegionAvail().Y - (ImGui.GetFrameHeightWithSpacing() * 2) - (165 * scale);
+        var visible = this.BuildVisibleFiles();
+        var listHeight = ImGui.GetContentRegionAvail().Y - (ImGui.GetFrameHeightWithSpacing() * 3) - (165 * scale);
         using (var listChild = ImRaii.Child("##files", new Vector2(0, MathF.Max(listHeight, 110 * scale)), true))
         {
             if (listChild)
-                this.DrawFileList(scale);
+                this.DrawFileList(visible, scale);
         }
 
+        this.DrawSelectionBar(visible);
+
         var addBtnWidth = ImGui.CalcTextSize("添加").X + ImGui.CalcTextSize("浏览…").X + (44 * scale);
-        ImGui.SetNextItemWidth(-addBtnWidth);
-        if (ImGui.InputTextWithHint("##manual", "粘贴 .dat 完整路径", ref this.manualPath, 1024, ImGuiInputTextFlags.EnterReturnsTrue))
-            this.StartManualAdd(this.manualPath);
-        ImGui.SameLine();
-        if (ImGui.Button("添加"))
-            this.StartManualAdd(this.manualPath);
-        ImGui.SameLine();
-        if (ImGui.Button("浏览…##manualBrowse"))
+        using (ImRaii.Disabled(this.ManualAddPending))
         {
-            var startDir = this.scanRoots.FirstOrDefault();
-            this.fileDialog.OpenFileDialog("选择 ARR 录像文件", ".dat", (ok, paths) =>
+            ImGui.SetNextItemWidth(-addBtnWidth);
+            if (ImGui.InputTextWithHint("##manual", "粘贴 .dat 完整路径", ref this.manualPath, 1024, ImGuiInputTextFlags.EnterReturnsTrue))
+                this.StartManualAdd([this.manualPath], autoCheck: false);
+            ImGui.SameLine();
+            if (ImGui.Button("添加"))
+                this.StartManualAdd([this.manualPath], autoCheck: false);
+            ImGui.SameLine();
+            if (ImGui.Button("浏览…##manualBrowse"))
             {
-                var first = ok ? paths.FirstOrDefault() : null;
-                if (!string.IsNullOrWhiteSpace(first))
-                    this.StartManualAdd(first);
-            }, 1, startDir);
+                var startDir = this.scanRoots.FirstOrDefault();
+                this.fileDialog.OpenFileDialog("选择 ARR 录像文件（可多选）", ".dat", (ok, paths) =>
+                {
+                    if (!ok || paths.Count == 0)
+                        return;
+                    this.StartManualAdd(paths, autoCheck: paths.Count > 1);
+                }, 0, startDir);
+            }
         }
 
         if (this.manualError != null)
@@ -762,9 +861,8 @@ public sealed class MainWindow : Window, IDisposable
         this.DrawFileInfo();
     }
 
-    private void DrawFileList(float scale)
+    private void DrawFileList(List<ReplayFileEntry> visible, float scale)
     {
-        var visible = this.BuildVisibleFiles();
         if (visible.Count == 0)
         {
             var emptyText = this.scanning
@@ -790,19 +888,23 @@ public sealed class MainWindow : Window, IDisposable
 
                     using (ImRaii.PushId(f.NormalizedPath))
                     {
+                        // 只有可处理的原始录像能勾选进批量队列
+                        var isChecked = this.checkedPaths.Contains(f.NormalizedPath);
+                        using (ImRaii.Disabled(!f.IsProcessable || this.IsBatchRunning))
+                        {
+                            if (ImGui.Checkbox("##chk", ref isChecked))
+                                this.SetChecked(f, isChecked);
+                        }
+
+                        ImGui.SameLine();
                         if (ImGui.Selectable(f.Name, isSel))
                             this.Select(f);
+                        if (ImGui.IsItemHovered())
+                            this.DrawEntryTooltip(f);
 
                         var badgeWidth = 96 * scale;
                         ImGui.SameLine(MathF.Max(ImGui.GetCursorPosX(), ImGui.GetWindowContentRegionMax().X - badgeWidth));
-                        if (f.Busy)
-                            ImGui.TextColored(Theme.Warn, "录制中");
-                        else if (f.Kind == ReplayFileKind.DebugOutput)
-                            ImGui.TextColored(Theme.Bad, "含真信息");
-                        else if (f.Kind == ReplayFileKind.Sanitized)
-                            ImGui.TextColored(Theme.Ok, "已脱敏");
-                        else
-                            ImGui.TextColored(Theme.TextMuted, f.Modified.ToString("MM-dd HH:mm", CultureInfo.InvariantCulture));
+                        DrawKindBadge(f);
                     }
                 }
             }
@@ -813,10 +915,62 @@ public sealed class MainWindow : Window, IDisposable
         }
     }
 
+    private static void DrawKindBadge(ReplayFileEntry f)
+    {
+        if (f.Busy)
+            ImGui.TextColored(Theme.Warn, "录制中");
+        else
+        {
+            switch (f.Kind)
+            {
+                case ReplayFileKind.DebugOutput:
+                    ImGui.TextColored(Theme.Bad, "含真信息");
+                    break;
+                case ReplayFileKind.MisleadingName:
+                    ImGui.TextColored(Theme.Bad, "疑似原件");
+                    break;
+                case ReplayFileKind.Sanitized:
+                    ImGui.TextColored(Theme.Ok, "已脱敏");
+                    break;
+                case ReplayFileKind.NotReplay:
+                    ImGui.TextColored(Theme.TextMuted, "非录像");
+                    break;
+                default:
+                    ImGui.TextColored(Theme.TextMuted, f.Modified.ToString("MM-dd HH:mm", CultureInfo.InvariantCulture));
+                    break;
+            }
+        }
+    }
+
+    private void DrawEntryTooltip(ReplayFileEntry f)
+    {
+        var duty = f.ContentId == 0 ? null : this.plugin.DutyNames.Get(f.ContentId);
+        using var tip = ImRaii.Tooltip();
+        if (duty != null)
+            ImGui.TextUnformatted(duty);
+        ImGui.TextColored(Theme.TextDim, $"{f.Modified.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)} · {FormatSize(f.Size)} · {f.FolderLabel}");
+        var hint = f.Kind switch
+        {
+            ReplayFileKind.MisleadingName => "文件名像脱敏输出，但文件头显示这是原始录像，切勿直接分享。",
+            ReplayFileKind.DebugOutput => "排错输出，可能仍含真实信息，不能加入批量。",
+            ReplayFileKind.Sanitized => "文件头显示这已是脱敏输出。",
+            ReplayFileKind.NotReplay => "文件头不是 ARR 录像。",
+            _ => f.Busy ? "正在写入或被占用，录完再来。" : null,
+        };
+        if (hint != null)
+            ImGui.TextColored(f.Kind is ReplayFileKind.MisleadingName or ReplayFileKind.DebugOutput ? Theme.Bad : Theme.TextDim, hint);
+    }
+
+    private static string FormatSize(long bytes) =>
+        bytes >= 1024 * 1024
+            ? $"{(bytes / (1024.0 * 1024.0)).ToString("0.0", CultureInfo.InvariantCulture)} MB"
+            : $"{(bytes / 1024.0).ToString("0", CultureInfo.InvariantCulture)} KB";
+
     private void Select(ReplayFileEntry file)
     {
-        if (this.IsRunning)
+        if (this.IsRunning || this.IsBatchRunning)
             return;
+        this.CloseBatchPanel();
         this.selected = file;
         this.result = null;
         this.ResetDebugFlags();
@@ -864,9 +1018,12 @@ public sealed class MainWindow : Window, IDisposable
             ImGui.SameLine();
             ImGui.TextUnformatted(FormatDuration(h.TotalMs));
             ImGui.SameLine();
-            ImGui.TextColored(Theme.TextDim, "副本 ID");
+            ImGui.TextColored(Theme.TextDim, "副本");
             ImGui.SameLine();
-            ImGui.TextUnformatted(h.ContentId.ToString(CultureInfo.InvariantCulture));
+            var duty = this.plugin.DutyNames.Get(h.ContentId);
+            ImGui.TextUnformatted(duty == null
+                ? h.ContentId.ToString(CultureInfo.InvariantCulture)
+                : $"{duty}（{h.ContentId.ToString(CultureInfo.InvariantCulture)}）");
 
             ImGui.TextColored(Theme.TextDim, "职业");
             ImGui.SameLine();
@@ -948,6 +1105,10 @@ public sealed class MainWindow : Window, IDisposable
 
         if (this.selected.Kind == ReplayFileKind.DebugOutput)
             Note(Theme.Bad, Theme.BadBg, "注意：这是一份带 _debug 标记的排错输出，可能仍保留真实隐私信息，切勿直接分享。");
+        else if (this.selected.Kind == ReplayFileKind.MisleadingName)
+            Note(Theme.Bad, Theme.BadBg, "注意：文件名像脱敏输出，但文件头显示这是原始录像，切勿直接分享。");
+        else if (this.selected.Kind == ReplayFileKind.Sanitized)
+            Note(Theme.Info, Theme.InfoBg, "文件头显示这已是脱敏输出，一般无需再次处理。");
 
         ImGui.TextColored(Theme.TextDim, "下面是这份录像里会被处理的内容。原名只显示遮罩，界面里不会出现原文。");
         var r = c.Risks;
@@ -1188,6 +1349,13 @@ public sealed class MainWindow : Window, IDisposable
     private void DrawOutput()
     {
         Section("④ 输出位置");
+        this.DrawOutputTarget();
+        this.DrawOutputFile();
+    }
+
+    /// <summary>输出到源文件夹 / 指定文件夹（单份与批量共用）。</summary>
+    private void DrawOutputTarget()
+    {
         var toFolder = this.Config.OutputToFolder;
         if (ImGui.RadioButton("源文件夹", !toFolder))
             this.SetOutputToFolder(false);
@@ -1220,7 +1388,10 @@ public sealed class MainWindow : Window, IDisposable
                 }, string.IsNullOrWhiteSpace(this.Config.TargetFolder) ? null : this.Config.TargetFolder);
             }
         }
+    }
 
+    private void DrawOutputFile()
+    {
         ImGui.TextColored(Theme.TextDim, "输出文件");
         ImGui.SameLine();
         var probe = this.probeState;
@@ -1237,7 +1408,7 @@ public sealed class MainWindow : Window, IDisposable
             ImGui.TextUnformatted(Path.GetFileName(probe.DestinationPath));
             ImGui.SameLine();
             if (probe.OutputExists)
-                ImGui.TextColored(Theme.Bad, "这一档已导出过");
+                ImGui.TextColored(Theme.Bad, "已有同名输出");
             else
                 ImGui.TextColored(Theme.Ok, "可写入");
             ImGui.TextColored(Theme.TextMuted, ReplayLibrary.MaskPath(probe.DestinationPath));
@@ -1245,7 +1416,7 @@ public sealed class MainWindow : Window, IDisposable
 
         ImGui.TextColored(
             Theme.TextMuted,
-            "文件名采用原录像内容 SHA-256 前 8 位 + 档位标签（开排错开关再加 _debug），不带副本名与日期。原文件永不修改，已存在文件永不覆盖。");
+            "文件名为 sanitized_副本名_档位_原录像 SHA-256 前 8 位（开排错开关再加 _debug），不含录制日期。原文件永不修改，已存在文件永不覆盖。");
     }
 
     private void SetOutputToFolder(bool value)

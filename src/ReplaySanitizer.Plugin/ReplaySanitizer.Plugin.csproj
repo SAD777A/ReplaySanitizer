@@ -21,9 +21,9 @@
 
     <AssemblyName>ReplaySanitizer</AssemblyName>
     <RootNamespace>ReplaySanitizer</RootNamespace>
-    <Version>0.2.0.0</Version>
-    <AssemblyVersion>0.2.0.0</AssemblyVersion>
-    <InformationalVersion>0.2.0.0-$(BuildRegion)</InformationalVersion>
+    <Version>0.3.0.0</Version>
+    <AssemblyVersion>0.3.0.0</AssemblyVersion>
+    <InformationalVersion>0.3.0.0-$(BuildRegion)</InformationalVersion>
     <Product>ReplaySanitizer</Product>
     <Authors>1010</Authors>
   </PropertyGroup>
@@ -38,6 +38,8 @@
     <Reference Include="Dalamud.Bindings.ImPlot"><HintPath>$(DalamudLibPath)/Dalamud.Bindings.ImPlot.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="FFXIVClientStructs"><HintPath>$(DalamudLibPath)/FFXIVClientStructs.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="InteropGenerator.Runtime"><HintPath>$(DalamudLibPath)/InteropGenerator.Runtime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Lumina"><HintPath>$(DalamudLibPath)/Lumina.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Lumina.Excel"><HintPath>$(DalamudLibPath)/Lumina.Excel.dll</HintPath><Private>false</Private></Reference>
   </ItemGroup>
 
   <ItemGroup>

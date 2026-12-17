@@ -1,5 +1,7 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -8,11 +10,25 @@ using System.Text.RegularExpressions;
 
 namespace ReplaySanitizer.Core;
 
+/// <summary>
+/// 录像文件种类。以文件头为准：本工具写出的文件头 localCID 恒为 0，游戏录出的原件恒不为 0；文件名只用于辅助区分排错输出。
+/// </summary>
 public enum ReplayFileKind
 {
+    /// <summary>原始录像（文件头 localCID ≠ 0）。</summary>
     Original,
+
+    /// <summary>已脱敏输出（文件头 localCID = 0）。</summary>
     Sanitized,
+
+    /// <summary>排错输出（文件头 localCID = 0 且文件名以 _debug.dat 结尾），可能仍含真实信息。</summary>
     DebugOutput,
+
+    /// <summary>文件名像脱敏输出（sanitized_ 前缀），但文件头显示是原件。</summary>
+    MisleadingName,
+
+    /// <summary>文件头不是 FFXIVREPLAY。</summary>
+    NotReplay,
 }
 
 public sealed record ReplayFileEntry(
@@ -24,7 +40,12 @@ public sealed record ReplayFileEntry(
     DateTime Modified,
     ReplayFileKind Kind,
     bool Busy,
-    bool HasSidecarJson);
+    bool HasSidecarJson,
+    ushort ContentId = 0)
+{
+    /// <summary>可进入脱敏队列：原始录像（含文件名误导的原件）且未被占用。</summary>
+    public bool IsProcessable => !this.Busy && this.Kind is ReplayFileKind.Original or ReplayFileKind.MisleadingName;
+}
 
 public sealed record ReplayScanResult(ReplayFileEntry[] Files, string[] Roots, string[] Warnings);
 
@@ -60,13 +81,62 @@ public static partial class ReplayLibrary
         }
     }
 
+    public const string OutputPrefix = "sanitized_";
+    private const string DebugSuffix = "_debug.dat";
+    private const int MaxDutyLabelLength = 48;
+
+    /// <summary>仅按文件名推测种类；读不到文件头（如正在录制被独占）时的回退。</summary>
     public static ReplayFileKind ClassifyFileName(string fileName)
     {
-        if (!fileName.StartsWith("sanitized_", StringComparison.OrdinalIgnoreCase))
+        if (!fileName.StartsWith(OutputPrefix, StringComparison.OrdinalIgnoreCase))
             return ReplayFileKind.Original;
-        return fileName.EndsWith("_debug.dat", StringComparison.OrdinalIgnoreCase)
+        return fileName.EndsWith(DebugSuffix, StringComparison.OrdinalIgnoreCase)
             ? ReplayFileKind.DebugOutput
             : ReplayFileKind.Sanitized;
+    }
+
+    /// <summary>
+    /// 按文件头判定种类：magic 不符为非录像；localCID ≠ 0 为原件（带 sanitized_ 前缀时标为文件名误导）；
+    /// localCID = 0 为本工具输出，文件名以 _debug.dat 结尾时视为排错输出。
+    /// </summary>
+    public static ReplayFileKind Classify(string fileName, ReadOnlySpan<byte> head)
+    {
+        if (head.Length < ReplayFormat.HeaderSize || !head[..ReplayFormat.Magic.Length].SequenceEqual(ReplayFormat.Magic))
+            return ReplayFileKind.NotReplay;
+
+        var localCid = BinaryPrimitives.ReadUInt64LittleEndian(head[ReplayFormat.HdrLocalCid..]);
+        if (localCid != 0)
+        {
+            return fileName.StartsWith(OutputPrefix, StringComparison.OrdinalIgnoreCase)
+                ? ReplayFileKind.MisleadingName
+                : ReplayFileKind.Original;
+        }
+
+        return fileName.EndsWith(DebugSuffix, StringComparison.OrdinalIgnoreCase)
+            ? ReplayFileKind.DebugOutput
+            : ReplayFileKind.Sanitized;
+    }
+
+    /// <summary>文件头中的 ContentFinderCondition 行号；不是录像时返回 0。</summary>
+    public static ushort ReadContentId(ReadOnlySpan<byte> head) =>
+        head.Length >= ReplayFormat.HeaderSize && head[..ReplayFormat.Magic.Length].SequenceEqual(ReplayFormat.Magic)
+            ? BinaryPrimitives.ReadUInt16LittleEndian(head[0x20..])
+            : (ushort)0;
+
+    /// <summary>只读取文件头（0x68 字节），允许与正在写入的进程共享；失败返回 null。</summary>
+    public static byte[]? TryReadHead(string path)
+    {
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var head = new byte[ReplayFormat.HeaderSize];
+            var read = fs.ReadAtLeast(head, head.Length, throwOnEndOfStream: false);
+            return read == head.Length ? head : head[..read];
+        }
+        catch (Exception)
+        {
+            return null;
+        }
     }
 
     /// <summary>
@@ -151,26 +221,9 @@ public static partial class ReplayLibrary
                     var norm = NormalizePath(path);
                     if (!seen.Add(norm))
                         continue;
-                    try
-                    {
-                        var info = new FileInfo(norm);
-                        if (!info.Exists)
-                            continue;
-                        files.Add(new ReplayFileEntry(
-                            norm,
-                            norm,
-                            info.Name,
-                            label,
-                            info.Length,
-                            info.LastWriteTime,
-                            ClassifyFileName(info.Name),
-                            IsBusy(norm),
-                            File.Exists(norm + ".json")));
-                    }
-                    catch (Exception)
-                    {
-                        // 单文件消失或不可访问时跳过，不影响其余文件
-                    }
+                    var entry = BuildEntry(norm, label);
+                    if (entry != null)
+                        files.Add(entry);
                 }
             }
         }
@@ -184,24 +237,33 @@ public static partial class ReplayLibrary
         if (string.IsNullOrEmpty(trimmed) || !trimmed.EndsWith(".dat", StringComparison.OrdinalIgnoreCase))
             return null;
         var norm = NormalizePath(trimmed);
-        if (!File.Exists(norm))
-            return null;
+        return File.Exists(norm) ? BuildEntry(norm, FolderManual) : null;
+    }
+
+    private static ReplayFileEntry? BuildEntry(string norm, string label)
+    {
         try
         {
             var info = new FileInfo(norm);
+            if (!info.Exists)
+                return null;
+            var head = TryReadHead(norm);
+            var kind = head == null ? ClassifyFileName(info.Name) : Classify(info.Name, head);
             return new ReplayFileEntry(
                 norm,
                 norm,
                 info.Name,
-                FolderManual,
+                label,
                 info.Length,
                 info.LastWriteTime,
-                ClassifyFileName(info.Name),
+                kind,
                 IsBusy(norm),
-                File.Exists(norm + ".json"));
+                File.Exists(norm + ".json"),
+                head == null ? (ushort)0 : ReadContentId(head));
         }
         catch (Exception)
         {
+            // 单文件消失或不可访问时跳过，不影响其余文件
             return null;
         }
     }
@@ -241,8 +303,74 @@ public static partial class ReplayLibrary
         }
     }
 
-    public static string OutputName(string hash8, string preset, bool debug) =>
-        $"sanitized_{hash8}_{preset}{(debug ? "_debug" : string.Empty)}.dat";
+    /// <summary>
+    /// 输出文件名：sanitized_&lt;副本名&gt;_&lt;档位&gt;_&lt;原件 SHA-256 前 8 位&gt;[_debug].dat。
+    /// 副本 ID 本就在文件头里，写进文件名不新增泄露；不写录制时间、原文件名与职业配置。
+    /// </summary>
+    public static string OutputName(string hash8, string preset, bool debug, string? dutyLabel = null)
+    {
+        var duty = SanitizeFileLabel(dutyLabel);
+        var dutyPart = duty.Length > 0 ? duty + "_" : string.Empty;
+        return $"{OutputPrefix}{dutyPart}{preset}_{hash8}{(debug ? "_debug" : string.Empty)}.dat";
+    }
+
+    /// <summary>0.2.0.0 及更早版本的输出文件名，仅用于判断“已存在同名输出”。</summary>
+    public static string LegacyOutputName(string hash8, string preset, bool debug) =>
+        $"{OutputPrefix}{hash8}_{preset}{(debug ? "_debug" : string.Empty)}.dat";
+
+    /// <summary>文件名里的副本段：优先副本名，查不到时用 cfc&lt;ID&gt;，ID 为 0 时为空。</summary>
+    public static string DutyLabel(ushort contentId, string? dutyName)
+    {
+        var clean = SanitizeFileLabel(dutyName);
+        if (clean.Length > 0)
+            return clean;
+        return contentId == 0 ? string.Empty : $"cfc{contentId.ToString(CultureInfo.InvariantCulture)}";
+    }
+
+    /// <summary>把任意文本收敛成安全的文件名片段：去掉非法与控制字符、合并空白、去首尾点与空格，按字素截断。</summary>
+    public static string SanitizeFileLabel(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return string.Empty;
+
+        var invalid = Path.GetInvalidFileNameChars();
+        var sb = new System.Text.StringBuilder(raw.Length);
+        var lastSpace = false;
+        foreach (var ch in raw)
+        {
+            var c = char.IsWhiteSpace(ch) ? ' ' : char.IsControl(ch) || Array.IndexOf(invalid, ch) >= 0 ? '_' : ch;
+            if (c == ' ')
+            {
+                if (!lastSpace)
+                    sb.Append(' ');
+                lastSpace = true;
+                continue;
+            }
+
+            lastSpace = false;
+            sb.Append(c);
+        }
+
+        var text = sb.ToString().Trim(' ', '.', '_');
+        var info = new StringInfo(text);
+        if (info.LengthInTextElements > MaxDutyLabelLength)
+            text = info.SubstringByTextElements(0, MaxDutyLabelLength).TrimEnd(' ', '.', '_');
+        return text;
+    }
+
+    /// <summary>目标文件夹里是否已有这一档的输出（同时检查旧版命名）。</summary>
+    public static bool OutputExists(string folder, string hash8, string preset, bool debug, string? dutyLabel)
+    {
+        try
+        {
+            return File.Exists(Path.Combine(folder, OutputName(hash8, preset, debug, dutyLabel)))
+                   || File.Exists(Path.Combine(folder, LegacyOutputName(hash8, preset, debug)));
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
 
     /// <summary>
     /// 事务性独占写出：同目录临时文件写满并刷盘，再原子提交到目标路径，绝不覆盖已有文件，异常自动清理临时文件。
@@ -320,7 +448,7 @@ public static partial class ReplayLibrary
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CreateHardLinkW(string lpFileName, string lpExistingFileName, IntPtr lpSecurityAttributes);
 
-    private static bool IsBusy(string path)
+    internal static bool IsBusy(string path)
     {
         try
         {
