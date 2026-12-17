@@ -11,17 +11,18 @@ using System.Text.RegularExpressions;
 namespace ReplaySanitizer.Core;
 
 /// <summary>
-/// 录像文件种类。以文件头为准：本工具写出的文件头 localCID 恒为 0，游戏录出的原件恒不为 0；文件名只用于辅助区分排错输出。
+/// 录像文件种类。以文件头为准：本工具写出的文件头 localCID 恒为 0、录制时间恒为统一值（默认 2026-01-01 UTC）；
+/// ARR 自动录制的原件 localCID 也是 0，但录制时间是真实时间。文件名只用于辅助区分排错输出。
 /// </summary>
 public enum ReplayFileKind
 {
-    /// <summary>原始录像（文件头 localCID ≠ 0）。</summary>
+    /// <summary>原始录像。</summary>
     Original,
 
-    /// <summary>已脱敏输出（文件头 localCID = 0）。</summary>
+    /// <summary>已脱敏输出（文件头 localCID = 0 且录制时间为统一默认值）。</summary>
     Sanitized,
 
-    /// <summary>排错输出（文件头 localCID = 0 且文件名以 _debug.dat 结尾），可能仍含真实信息。</summary>
+    /// <summary>排错输出（已脱敏特征 + 文件名以 _debug.dat 结尾），可能仍含真实信息。</summary>
     DebugOutput,
 
     /// <summary>文件名像脱敏输出（sanitized_ 前缀），但文件头显示是原件。</summary>
@@ -43,6 +44,9 @@ public sealed record ReplayFileEntry(
     bool HasSidecarJson,
     ushort ContentId = 0)
 {
+    /// <summary>界面显示用文件名：遮蔽录像槽文件名中的 16 位 CID（FFXIV_&lt;CID&gt;_00N.dat）。</summary>
+    public string DisplayName { get; } = ReplayLibrary.MaskPath(Name);
+
     /// <summary>可进入脱敏队列：原始录像（含文件名误导的原件）且未被占用。</summary>
     public bool IsProcessable => !this.Busy && this.Kind is ReplayFileKind.Original or ReplayFileKind.MisleadingName;
 }
@@ -62,12 +66,14 @@ public static partial class ReplayLibrary
     public const string FolderAutoRenamed = "replay/autorenamed/";
     public const string FolderManual = "手动添加";
 
-    [GeneratedRegex(@"FFXIV_CHR[0-9A-Fa-f]{16}", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex CharacterFolderRegex();
+    [GeneratedRegex(@"FFXIV_(CHR)?[0-9A-Fa-f]{16}", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex CharacterIdRegex();
 
-    /// <summary>完整遮蔽路径中的 FFXIV_CHR&lt;16位CID&gt;，不留任何尾号。</summary>
+    /// <summary>完整遮蔽路径或文件名中的 16 位 CID：角色目录 FFXIV_CHR&lt;CID&gt; 与录像槽文件 FFXIV_&lt;CID&gt;_00N.dat，不留任何尾号。</summary>
     public static string MaskPath(string path) =>
-        string.IsNullOrEmpty(path) ? string.Empty : CharacterFolderRegex().Replace(path, "FFXIV_CHR****************");
+        string.IsNullOrEmpty(path)
+            ? string.Empty
+            : CharacterIdRegex().Replace(path, m => m.Groups[1].Success ? "FFXIV_CHR****************" : "FFXIV_****************");
 
     public static string NormalizePath(string path)
     {
@@ -85,7 +91,7 @@ public static partial class ReplayLibrary
     private const string DebugSuffix = "_debug.dat";
     private const int MaxDutyLabelLength = 48;
 
-    /// <summary>仅按文件名推测种类；读不到文件头（如正在录制被独占）时的回退。</summary>
+    /// <summary>仅按文件名推测种类（不可作为安全判断依据，列表与批量一律以文件头为准）。</summary>
     public static ReplayFileKind ClassifyFileName(string fileName)
     {
         if (!fileName.StartsWith(OutputPrefix, StringComparison.OrdinalIgnoreCase))
@@ -96,8 +102,9 @@ public static partial class ReplayLibrary
     }
 
     /// <summary>
-    /// 按文件头判定种类：magic 不符为非录像；localCID ≠ 0 为原件（带 sanitized_ 前缀时标为文件名误导）；
-    /// localCID = 0 为本工具输出，文件名以 _debug.dat 结尾时视为排错输出。
+    /// 按文件头判定种类：magic 不符为非录像；localCID = 0 且录制时间等于统一默认值时为本工具输出
+    /// （文件名以 _debug.dat 结尾时视为排错输出）；其余为原件，带 sanitized_ 前缀时标为文件名误导。
+    /// 注意 ARR 自动录制会把原件的 localCID 写成 0，因此不能只看 localCID。
     /// </summary>
     public static ReplayFileKind Classify(string fileName, ReadOnlySpan<byte> head)
     {
@@ -105,7 +112,8 @@ public static partial class ReplayLibrary
             return ReplayFileKind.NotReplay;
 
         var localCid = BinaryPrimitives.ReadUInt64LittleEndian(head[ReplayFormat.HdrLocalCid..]);
-        if (localCid != 0)
+        var timestamp = BinaryPrimitives.ReadUInt32LittleEndian(head[ReplayFormat.HdrTimestamp..]);
+        if (localCid != 0 || timestamp != ReplaySanitizerEngine.DefaultTimestamp)
         {
             return fileName.StartsWith(OutputPrefix, StringComparison.OrdinalIgnoreCase)
                 ? ReplayFileKind.MisleadingName
@@ -248,7 +256,8 @@ public static partial class ReplayLibrary
             if (!info.Exists)
                 return null;
             var head = TryReadHead(norm);
-            var kind = head == null ? ClassifyFileName(info.Name) : Classify(info.Name, head);
+            // 读不到文件头时保守按原件处理，绝不仅凭文件名标为已脱敏
+            var kind = head == null ? ReplayFileKind.Original : Classify(info.Name, head);
             return new ReplayFileEntry(
                 norm,
                 norm,

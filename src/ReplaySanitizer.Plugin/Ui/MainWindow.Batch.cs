@@ -262,7 +262,7 @@ public sealed partial class MainWindow
                         if (ImGui.SmallButton("移除"))
                             remove = e.NormalizedPath;
                         ImGui.SameLine();
-                        ImGui.TextUnformatted(e.Name);
+                        ImGui.TextUnformatted(e.DisplayName);
                         if (!visibleSet.Contains(e.NormalizedPath))
                         {
                             ImGui.SameLine();
@@ -434,6 +434,7 @@ public sealed partial class MainWindow
             ImGui.SameLine();
             if (ImGui.Button("完成"))
             {
+                run.Cts.Dispose();
                 this.batch = null;
                 if (this.checkedPaths.Count == 0)
                     this.batchPanel = false;
@@ -503,7 +504,7 @@ public sealed partial class MainWindow
             {
                 foreach (var e in entries)
                 {
-                    ImGui.TextUnformatted(e.Name);
+                    ImGui.TextUnformatted(e.DisplayName);
                     if (!visibleSet.Contains(e.NormalizedPath))
                     {
                         ImGui.SameLine();
@@ -519,7 +520,7 @@ public sealed partial class MainWindow
         {
             if (ImGui.Button("确认开始"))
             {
-                var items = entries.Select(e => new BatchSource(e.FullPath, e.Name)).ToArray();
+                var items = entries.Select(e => new BatchSource(e.FullPath, e.DisplayName)).ToArray();
                 var folder = this.Config.OutputToFolder ? this.Config.TargetFolder.Trim() : null;
                 this.StartBatch(items, this.BatchPreset, folder);
                 ImGui.CloseCurrentPopup();

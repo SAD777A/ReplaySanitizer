@@ -21,9 +21,9 @@
 
     <AssemblyName>ReplaySanitizer</AssemblyName>
     <RootNamespace>ReplaySanitizer</RootNamespace>
-    <Version>0.3.0.0</Version>
-    <AssemblyVersion>0.3.0.0</AssemblyVersion>
-    <InformationalVersion>0.3.0.0-$(BuildRegion)</InformationalVersion>
+    <Version>0.3.1.0</Version>
+    <AssemblyVersion>0.3.1.0</AssemblyVersion>
+    <InformationalVersion>0.3.1.0-$(BuildRegion)</InformationalVersion>
     <Product>ReplaySanitizer</Product>
     <Authors>1010</Authors>
   </PropertyGroup>

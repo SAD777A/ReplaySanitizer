@@ -372,6 +372,9 @@ public sealed class ReplaySanitizerCoreTests
         Assert.Equal(
             @"C:\Games\FFXIV_CHR****************\replay\test.dat",
             ReplayLibrary.MaskPath(@"C:\Games\ffxiv_chr00400012dc0b2bbd\replay\test.dat"));
+        Assert.Equal(
+            @"C:\Games\FFXIV_CHR****************\replay\FFXIV_****************_001.dat",
+            ReplayLibrary.MaskPath(@"C:\Games\FFXIV_CHR0040000002C47189\replay\FFXIV_0040000002C47189_001.dat"));
 
         Assert.Equal(ReplayFileKind.Original, ReplayLibrary.ClassifyFileName("O8S.dat"));
         Assert.Equal(ReplayFileKind.Sanitized, ReplayLibrary.ClassifyFileName("sanitized_12345678_share.dat"));
@@ -582,6 +585,15 @@ public sealed class ReplaySanitizerCoreTests
         var (debugOut, _) = ReplaySanitizerEngine.Sanitize(original, new SanitizeOptions(KeepCid: true));
 
         Assert.Equal(ReplayFileKind.Original, ReplayLibrary.Classify("O8S 2026.12.13.dat", original));
+
+        // ARR 自动录制的原件文件头 localCID 为 0，但录制时间是真实时间，仍应判为原件
+        var arrOriginal = MakeReplay(players, localCid: 0UL);
+        Assert.Equal(ReplayFileKind.Original, ReplayLibrary.Classify("O8S 2026.12.13.dat", arrOriginal));
+        Assert.Equal(ReplayFileKind.MisleadingName, ReplayLibrary.Classify("sanitized_12345678_share.dat", arrOriginal));
+
+        // 改了文件头时间的输出不再被识别为已脱敏（偏保守：只会被当作原件再处理一次）
+        var (customTs, _) = ReplaySanitizerEngine.Sanitize(original, new SanitizeOptions(JobLook: true, KeepRace: true, Timestamp: 1700000000));
+        Assert.Equal(ReplayFileKind.Original, ReplayLibrary.Classify("x.dat", customTs));
         Assert.Equal(ReplayFileKind.MisleadingName, ReplayLibrary.Classify("sanitized_12345678_share.dat", original));
         Assert.Equal(ReplayFileKind.Sanitized, ReplayLibrary.Classify("sanitized_12345678_share.dat", sanitized));
         Assert.Equal(ReplayFileKind.Sanitized, ReplayLibrary.Classify("renamed.dat", sanitized));

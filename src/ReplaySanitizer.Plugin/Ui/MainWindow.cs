@@ -680,7 +680,7 @@ public sealed partial class MainWindow : Window, IDisposable
                 continue;
             if (this.folderFilter != ReplayLibrary.AllFolders && f.FolderLabel != this.folderFilter)
                 continue;
-            if (this.search.Length > 0 && !f.Name.Contains(this.search, StringComparison.OrdinalIgnoreCase))
+            if (this.search.Length > 0 && !f.DisplayName.Contains(this.search, StringComparison.OrdinalIgnoreCase))
                 continue;
             if (seen.Add(f.NormalizedPath))
                 list.Add(f);
@@ -897,7 +897,7 @@ public sealed partial class MainWindow : Window, IDisposable
                         }
 
                         ImGui.SameLine();
-                        if (ImGui.Selectable(f.Name, isSel))
+                        if (ImGui.Selectable(f.DisplayName, isSel))
                             this.Select(f);
                         if (ImGui.IsItemHovered())
                             this.DrawEntryTooltip(f);
@@ -1281,8 +1281,10 @@ public sealed partial class MainWindow : Window, IDisposable
 
         ImGui.SetNextItemWidth(160 * scale);
         ImGui.InputText("文件头时间（Unix 秒）", ref this.timestampText, 12, ImGuiInputTextFlags.CharsDecimal);
-        if (!this.TryParseTimestamp(out _))
+        if (!this.TryParseTimestamp(out var tsValue))
             ImGui.TextColored(Theme.Bad, "时间需在 0 到 4294967295 之间");
+        else if (tsValue != ReplaySanitizerEngine.DefaultTimestamp)
+            ImGui.TextColored(Theme.Warn, "改成非默认时间后，列表将无法把输出识别为「已脱敏」");
 
         ImGui.TextColored(Theme.TextDim, "手动指定 opcode（留空自动探测，只接受 0x 开头的十六进制）");
         var layout = this.checkup?.Layout;
