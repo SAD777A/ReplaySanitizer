@@ -85,6 +85,7 @@ public sealed partial class MainWindow : Window, IDisposable
 
     // 批量勾选集合：键为规范化路径（忽略大小写），切换筛选不清空
     private readonly HashSet<string> checkedPaths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, ReplayFileStamp> checkedStamps = new(StringComparer.OrdinalIgnoreCase);
 
     // 选中录像的单一不可变快照与体检结果
     private CancellationTokenSource? inspectCts;
@@ -344,7 +345,7 @@ public sealed partial class MainWindow : Window, IDisposable
         if (this.IsBatchRunning)
             return;
         foreach (var e in added.Where(e => e.IsProcessable))
-            this.checkedPaths.Add(e.NormalizedPath);
+            this.CheckEntry(e);
         if (this.checkedPaths.Count > 0)
             this.OpenBatchPanel();
     }
@@ -548,6 +549,9 @@ public sealed partial class MainWindow : Window, IDisposable
             ct.ThrowIfCancellationRequested();
             try
             {
+                // 载入后录像槽可能被新录像覆盖：不导出已经不是磁盘上那份的旧快照
+                if (ReplayLibrary.TryGetStamp(snapshot.Path) != snapshot.Stamp)
+                    throw new ReplayException(ReplayErrorKind.Io, "录像在载入后被改动（可能被新录像覆盖），已停止。请刷新列表后重新选择该文件。");
                 var (outBytes, report) = ReplaySanitizerEngine.Sanitize(snapshot.Bytes, options);
                 ct.ThrowIfCancellationRequested();
 
@@ -953,7 +957,7 @@ public sealed partial class MainWindow : Window, IDisposable
         {
             ReplayFileKind.MisleadingName => "文件名像脱敏输出，但文件头显示这是原始录像，切勿直接分享。",
             ReplayFileKind.DebugOutput => "排错输出，可能仍含真实信息，不能加入批量。",
-            ReplayFileKind.Sanitized => "文件头显示这已是脱敏输出。",
+            ReplayFileKind.Sanitized => "文件头显示这是本工具的分享版输出（仅按文件头判断，未逐字节复核）。",
             ReplayFileKind.NotReplay => "文件头不是 ARR 录像。",
             _ => f.Busy ? "正在写入或被占用，录完再来。" : null,
         };
@@ -1104,11 +1108,11 @@ public sealed partial class MainWindow : Window, IDisposable
             Note(Theme.Warn, Theme.WarnBg, "高级区的手动 opcode 已改动，请点击「用这些 opcode 重新体检」后再执行预检或脱敏。");
 
         if (this.selected.Kind == ReplayFileKind.DebugOutput)
-            Note(Theme.Bad, Theme.BadBg, "注意：这是一份带 _debug 标记的排错输出，可能仍保留真实隐私信息，切勿直接分享。");
+            Note(Theme.Bad, Theme.BadBg, "注意：这是一份排错输出（文件头或 _debug 标记显示），可能仍保留真实隐私信息，切勿直接分享。");
         else if (this.selected.Kind == ReplayFileKind.MisleadingName)
             Note(Theme.Bad, Theme.BadBg, "注意：文件名像脱敏输出，但文件头显示这是原始录像，切勿直接分享。");
         else if (this.selected.Kind == ReplayFileKind.Sanitized)
-            Note(Theme.Info, Theme.InfoBg, "文件头显示这已是脱敏输出，一般无需再次处理。");
+            Note(Theme.Info, Theme.InfoBg, "文件头显示这是本工具的分享版输出，一般无需再次处理。这只是文件头判断，没有逐字节复核。");
 
         ImGui.TextColored(Theme.TextDim, "下面是这份录像里会被处理的内容。原名只显示遮罩，界面里不会出现原文。");
         var r = c.Risks;

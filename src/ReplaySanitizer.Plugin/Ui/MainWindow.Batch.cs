@@ -28,7 +28,7 @@ public sealed partial class MainWindow
         (SanitizePresetHelper.Anon, "极致匿名", "换成职业校服，统一成中原族男性的脸和体型"),
     ];
 
-    private sealed record BatchSource(string Path, string Name);
+    private sealed record BatchSource(string Path, string Name, ReplayFileStamp Stamp);
 
     private sealed class BatchRun
     {
@@ -121,13 +121,20 @@ public sealed partial class MainWindow
             return;
         if (value && f.IsProcessable)
         {
-            this.checkedPaths.Add(f.NormalizedPath);
+            this.CheckEntry(f);
             this.OpenBatchPanel();
         }
         else
         {
             this.checkedPaths.Remove(f.NormalizedPath);
         }
+    }
+
+    /// <summary>加入勾选并记下此刻看到的文件身份；处理时身份不符（被新录像覆盖）就跳过。</summary>
+    private void CheckEntry(ReplayFileEntry f)
+    {
+        this.checkedPaths.Add(f.NormalizedPath);
+        this.checkedStamps[f.NormalizedPath] = f.Stamp;
     }
 
     /// <summary>刷新后去掉已消失或不再可处理（如已在录制中）的勾选。</summary>
@@ -173,7 +180,7 @@ public sealed partial class MainWindow
                 if (ImGui.SmallButton("全选当前筛选"))
                 {
                     foreach (var f in visibleProcessable)
-                        this.checkedPaths.Add(f.NormalizedPath);
+                        this.CheckEntry(f);
                     this.OpenBatchPanel();
                 }
             }
@@ -520,7 +527,8 @@ public sealed partial class MainWindow
         {
             if (ImGui.Button("确认开始"))
             {
-                var items = entries.Select(e => new BatchSource(e.FullPath, e.DisplayName)).ToArray();
+                var items = entries.Select(e => new BatchSource(
+                    e.FullPath, e.DisplayName, this.checkedStamps.GetValueOrDefault(e.NormalizedPath, e.Stamp))).ToArray();
                 var folder = this.Config.OutputToFolder ? this.Config.TargetFolder.Trim() : null;
                 this.StartBatch(items, this.BatchPreset, folder);
                 ImGui.CloseCurrentPopup();
@@ -550,7 +558,7 @@ public sealed partial class MainWindow
             for (var i = 0; i < run.Items.Length; i++)
             {
                 Volatile.Write(ref run.Current, i);
-                var res = ReplayBatch.ProcessOne(run.Items[i].Path, run.Preset, run.OutputFolder, duties.Get, ct);
+                var res = ReplayBatch.ProcessOne(run.Items[i].Path, run.Preset, run.OutputFolder, duties.Get, ct, run.Items[i].Stamp);
                 Volatile.Write(ref run.Results[i], res);
             }
 

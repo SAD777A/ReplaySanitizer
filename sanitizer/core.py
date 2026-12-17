@@ -27,6 +27,8 @@ FAKE_ACCOUNT_BASE = 0x00AA00000000F000
 FAKE_PARTY_IDS = (0x0001000000000001, 0x0001000000000002)
 DEFAULT_WORLD = 40
 DEFAULT_TIMESTAMP = 1767225600  # 2026-01-01 00:00:00 UTC
+# 排错输出（保留任一真实信息）使用默认时间时改写为此值，便于仅凭文件头把它和可分享输出区分开
+DEBUG_TIMESTAMP = DEFAULT_TIMESTAMP + 1
 T = TypeVar("T")
 LATIN_NAME_IN_DATA = re.compile(rb"(?<![A-Za-z'\-])[A-Z][a-z'\-]{1,14} [A-Z][a-z'\-]{1,14}(?=\x00)")
 
@@ -42,6 +44,15 @@ class SanitizeOptions:
     world: int = DEFAULT_WORLD
     timestamp: int = DEFAULT_TIMESTAMP
     overrides: OpcodeOverrides = field(default_factory=OpcodeOverrides)
+
+    @property
+    def any_debug_keep(self) -> bool:
+        return self.keep_world or self.keep_cid or self.keep_account or self.keep_banner
+
+    @property
+    def header_timestamp(self) -> int:
+        """实际写入文件头的时间：排错输出沿用默认时间时改用 DEBUG_TIMESTAMP。"""
+        return DEBUG_TIMESTAMP if self.any_debug_keep and self.timestamp == DEFAULT_TIMESTAMP else self.timestamp
 
 
 @dataclass
@@ -437,7 +448,7 @@ def sanitize(data: bytes, options: SanitizeOptions = SanitizeOptions()) -> tuple
         out[pos:pos + len(new)] = new
 
     # 7. 文件头
-    struct.pack_into("<I", out, HDR_TIMESTAMP, options.timestamp)
+    struct.pack_into("<I", out, HDR_TIMESTAMP, options.header_timestamp)
     struct.pack_into("<Q", out, HDR_LOCAL_CID, 0)
 
     problems = verify(buf, out, replay, layout, ids, options, targets, gears)
@@ -465,7 +476,7 @@ def verify(orig: bytes, out: bytearray, replay: Replay, layout: Layout, ids: _Id
             [(s.opcode, s.length, s.ms, s.oid, s.offset) for s in replay.segments]:
         problems.append("输出 segment 头与输入不一致")
     if whole[:len(MAGIC)] != MAGIC or u64(whole, HDR_LOCAL_CID) != 0 \
-            or struct.unpack_from("<I", whole, HDR_TIMESTAMP)[0] != options.timestamp:
+            or struct.unpack_from("<I", whole, HDR_TIMESTAMP)[0] != options.header_timestamp:
         problems.append("文件头 localCID / timestamp 未按预期改写")
 
     def scan(label: str, needles: Iterable[bytes]) -> None:

@@ -171,6 +171,7 @@ public static class ReplayDetector
         if (equipOp.HasValue)
             skip.Add(equipOp.Value);
         var actors = CollectKnownActors(buf, groups, players, party);
+        AddCountdownShapedActors(buf, groups, skip, actors);
         var worldPackets = DetectWorldPackets(buf, groups, skip, actors);
         return new DetectedLayout(spawnOp, players, party, bannerOp, equipOp, worldPackets);
     }
@@ -323,7 +324,15 @@ public static class ReplayDetector
         return acc ?? new HashSet<int>();
     }
 
-    private static PartyProbe? ProbeParty(ReadOnlySpan<byte> buf, ReplaySegment seg, Dictionary<ulong, DetectedPlayer> byCid)
+    private static int Gcd(int a, int b)
+    {
+        while (b != 0)
+            (a, b) = (b, a % b);
+        return a;
+    }
+
+    /// <summary>按已知 ContentId 命中位置推槽位布局；forcedStride 省略时取命中间距的最大公约数，给定时须整除该值。</summary>
+    private static PartyProbe? ProbeParty(ReadOnlySpan<byte> buf, ReplaySegment seg, Dictionary<ulong, DetectedPlayer> byCid, int? forcedStride = null)
     {
         var body = buf.Slice(seg.Offset, seg.Length);
         var hits = new List<(int Pos, ulong Cid)>();
@@ -337,21 +346,13 @@ public static class ReplayDetector
             return null;
         hits.Sort((a, b) => a.Pos != b.Pos ? a.Pos.CompareTo(b.Pos) : a.Cid.CompareTo(b.Cid));
 
-        var stride = int.MaxValue;
+        var step = 0;
         for (var i = 0; i < hits.Count - 1; i++)
-        {
-            var d = hits[i + 1].Pos - hits[i].Pos;
-            if (d < stride)
-                stride = d;
-        }
+            step = Gcd(step, hits[i + 1].Pos - hits[i].Pos);
 
-        if (stride < PartyMinStride)
+        var stride = forcedStride ?? step;
+        if (stride < PartyMinStride || step % stride != 0)
             return null;
-        for (var i = 0; i < hits.Count - 1; i++)
-        {
-            if ((hits[i + 1].Pos - hits[i].Pos) % stride != 0)
-                return null;
-        }
 
         var cidOff = hits[0].Pos % stride;
         var slots = seg.Length / stride;
@@ -407,6 +408,84 @@ public static class ReplayDetector
         return new PartyProbe(seg.Length, stride, cidOff, nameOff, IntersectAll(worldSets));
     }
 
+    private static List<PartyProbe> ProbePartyAll(
+        ReadOnlySpan<byte> buf, List<ReplaySegment> segs, Dictionary<ulong, DetectedPlayer> byCid, int? stride)
+    {
+        var probes = new List<PartyProbe>();
+        foreach (var seg in segs)
+        {
+            var pr = ProbeParty(buf, seg, byCid, stride);
+            if (pr != null)
+                probes.Add(pr);
+        }
+
+        return probes;
+    }
+
+    /// <summary>按更细的 stride 切槽：所有 ContentId 非零的槽都必须带合法姓名，且至少有一个这样的槽不在 coarse 网格上。</summary>
+    private static bool FinerPartySlotsFound(
+        ReadOnlySpan<byte> buf, List<ReplaySegment> segs, int stride, int cidOff, int nameOff, int coarse)
+    {
+        var found = false;
+        foreach (var seg in segs)
+        {
+            for (var k = 0; k < seg.Length / stride; k++)
+            {
+                var s = seg.Offset + (k * stride);
+                if (ReplayFormat.U64(buf, s + cidOff) == 0)
+                    continue;
+                var name = ReplayFormat.ReadCStr(buf, s + nameOff);
+                if (name == null || name.Length == 0 || !IsValidName(name))
+                    return false;
+                found |= (k * stride) % coarse != 0;
+            }
+        }
+
+        return found;
+    }
+
+    /// <summary>
+    /// 已知队员恰好隔槽排列时，命中间距是真实槽距的整数倍，中间的陌生队员槽会被跳过。
+    /// 先把各段统一到槽距的最大公约数，再逐级尝试更细的约数：只有新增出来的槽里确有合法 ContentId + 姓名、
+    /// 且所有非空槽都自洽时才采用。
+    /// </summary>
+    private static List<PartyProbe> RefinePartyStride(
+        ReadOnlySpan<byte> buf, List<ReplaySegment> segs, Dictionary<ulong, DetectedPlayer> byCid, List<PartyProbe> probes)
+    {
+        var stride = probes.Select(pr => pr.Stride).Aggregate(Gcd);
+        if (probes.Any(pr => pr.Stride != stride))
+        {
+            var regrid = ProbePartyAll(buf, segs, byCid, stride);
+            if (regrid.Count != probes.Count)
+                return probes; // 统一不了就保留原结果，交给后续一致性检查 fail-closed
+            probes = regrid;
+        }
+
+        while (true)
+        {
+            var refined = false;
+            for (var finer = stride / 2; finer >= PartyMinStride; finer--)
+            {
+                if (stride % finer != 0)
+                    continue;
+                var cand = ProbePartyAll(buf, segs, byCid, finer);
+                var offs = cand.Select(pr => (pr.CidOff, pr.NameOff)).Distinct().ToList();
+                if (cand.Count != probes.Count || offs.Count != 1)
+                    continue;
+                if (FinerPartySlotsFound(buf, segs, finer, offs[0].CidOff, offs[0].NameOff, stride))
+                {
+                    probes = cand;
+                    stride = finer;
+                    refined = true;
+                    break;
+                }
+            }
+
+            if (!refined)
+                return probes;
+        }
+    }
+
     private static PartyLayout? DetectParty(
         ReadOnlySpan<byte> buf,
         Dictionary<ushort, List<ReplaySegment>> groups,
@@ -420,21 +499,12 @@ public static class ReplayDetector
         var cands = new Dictionary<ushort, List<PartyProbe>>();
         foreach (var op in ops)
         {
-            if (!groups.TryGetValue(op, out var segs))
+            if (!groups.TryGetValue(op, out var allSegs))
                 continue;
-            var probes = new List<PartyProbe>();
-            foreach (var seg in segs)
-            {
-                if (seg.Length >= 2 * PartyMinStride)
-                {
-                    var pr = ProbeParty(buf, seg, byCid);
-                    if (pr != null)
-                        probes.Add(pr);
-                }
-            }
-
+            var segs = allSegs.Where(seg => seg.Length >= 2 * PartyMinStride).ToList();
+            var probes = ProbePartyAll(buf, segs, byCid, null);
             if (probes.Count > 0)
-                cands[op] = probes;
+                cands[op] = RefinePartyStride(buf, segs, byCid, probes);
         }
 
         if (overrideOp.HasValue && cands.Count == 0)
@@ -631,6 +701,45 @@ public static class ReplayDetector
         }
 
         return actors;
+    }
+
+    /// <summary>
+    /// 补充只出现在单人事件包里的陌生发起者：段内按默认 Countdown 布局同时具备非零 AccountId、非零 ContentId、
+    /// 玩家 EntityId 与合法姓名时，视为已知角色，让后续探测能识别并脱敏该 opcode。
+    /// ContentId 须超过 32 位（真实值形如 0x0040_xxxx_xxxx_xxxx），避免把小整数误当身份全局替换。
+    /// </summary>
+    private static void AddCountdownShapedActors(
+        ReadOnlySpan<byte> buf,
+        Dictionary<ushort, List<ReplaySegment>> groups,
+        HashSet<ushort> skip,
+        Dictionary<ulong, KnownActor> actors)
+    {
+        foreach (var op in groups.Keys.OrderBy(x => x))
+        {
+            if (skip.Contains(op))
+                continue;
+            foreach (var seg in groups[op])
+            {
+                if (seg.Length < ReplayFormat.CountdownDefaultName + 3)
+                    continue;
+                var b = seg.Offset;
+                var acc = ReplayFormat.U64(buf, b + ReplayFormat.CountdownDefaultAccount);
+                var cid = ReplayFormat.U64(buf, b + ReplayFormat.CountdownDefaultCid);
+                var oid = ReplayFormat.U32(buf, b + ReplayFormat.CountdownDefaultEntity);
+                if (acc == 0 || cid <= 0xFFFFFFFFUL || actors.ContainsKey(cid)
+                    || oid < ReplayFormat.PlayerOidMin || oid >= ReplayFormat.PlayerOidMax)
+                    continue;
+                var name = ReplayFormat.ReadCStr(buf, b + ReplayFormat.CountdownDefaultName,
+                    Math.Min(ReplayFormat.NameField, seg.Length - ReplayFormat.CountdownDefaultName));
+                if (name == null || name.Length == 0 || !IsValidName(name))
+                    continue;
+                var worlds = new HashSet<ushort>();
+                var world = ReplayFormat.U16(buf, b + ReplayFormat.CountdownDefaultWorld);
+                if (world != 0)
+                    worlds.Add(world);
+                actors[cid] = new KnownActor(cid, name, acc, oid, worlds);
+            }
+        }
     }
 
     private static WorldPacketProbe? ProbeWorldPacket(ReadOnlySpan<byte> buf, ReplaySegment seg, Dictionary<ulong, KnownActor> actors)

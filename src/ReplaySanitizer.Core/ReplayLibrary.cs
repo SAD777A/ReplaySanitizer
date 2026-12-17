@@ -42,10 +42,14 @@ public sealed record ReplayFileEntry(
     ReplayFileKind Kind,
     bool Busy,
     bool HasSidecarJson,
-    ushort ContentId = 0)
+    ushort ContentId = 0,
+    DateTime ModifiedUtc = default)
 {
     /// <summary>界面显示用文件名：遮蔽录像槽文件名中的 16 位 CID（FFXIV_&lt;CID&gt;_00N.dat）。</summary>
     public string DisplayName { get; } = ReplayLibrary.MaskPath(Name);
+
+    /// <summary>扫描时看到的文件身份（大小 + 修改时间），用于发现勾选后被新录像覆盖的情况。</summary>
+    public ReplayFileStamp Stamp => new(this.Size, this.ModifiedUtc == default ? this.Modified.ToUniversalTime() : this.ModifiedUtc);
 
     /// <summary>可进入脱敏队列：原始录像（含文件名误导的原件）且未被占用。</summary>
     public bool IsProcessable => !this.Busy && this.Kind is ReplayFileKind.Original or ReplayFileKind.MisleadingName;
@@ -53,7 +57,11 @@ public sealed record ReplayFileEntry(
 
 public sealed record ReplayScanResult(ReplayFileEntry[] Files, string[] Roots, string[] Warnings);
 
-public sealed record ReplaySnapshot(string Path, byte[] Bytes, string Sha256Hex, string Hash8, bool HasSidecarJson);
+/// <summary>文件身份：大小 + 最后写入时间（UTC）。录像槽被新录像覆盖时两者至少有一个会变。</summary>
+public readonly record struct ReplayFileStamp(long Size, DateTime ModifiedUtc);
+
+public sealed record ReplaySnapshot(
+    string Path, byte[] Bytes, string Sha256Hex, string Hash8, bool HasSidecarJson, ReplayFileStamp Stamp = default);
 
 /// <summary>
 /// 录像目录发现、路径打码、不可变快照读取与原子独占写出。
@@ -102,9 +110,11 @@ public static partial class ReplayLibrary
     }
 
     /// <summary>
-    /// 按文件头判定种类：magic 不符为非录像；localCID = 0 且录制时间等于统一默认值时为本工具输出
-    /// （文件名以 _debug.dat 结尾时视为排错输出）；其余为原件，带 sanitized_ 前缀时标为文件名误导。
+    /// 按文件头判定种类：magic 不符为非录像；localCID = 0 且录制时间等于排错专用值时为排错输出；
+    /// localCID = 0 且录制时间等于统一默认值时为本工具输出（文件名以 _debug.dat 结尾时仍按排错输出处理，
+    /// 兼容旧版写出的排错文件）；其余为原件，带 sanitized_ 前缀时标为文件名误导。
     /// 注意 ARR 自动录制会把原件的 localCID 写成 0，因此不能只看 localCID。
+    /// 这只是文件头推断，不等于逐字节复核过隐私字段。
     /// </summary>
     public static ReplayFileKind Classify(string fileName, ReadOnlySpan<byte> head)
     {
@@ -113,6 +123,9 @@ public static partial class ReplayLibrary
 
         var localCid = BinaryPrimitives.ReadUInt64LittleEndian(head[ReplayFormat.HdrLocalCid..]);
         var timestamp = BinaryPrimitives.ReadUInt32LittleEndian(head[ReplayFormat.HdrTimestamp..]);
+        if (localCid == 0 && timestamp == ReplaySanitizerEngine.DebugTimestamp)
+            return ReplayFileKind.DebugOutput;
+
         if (localCid != 0 || timestamp != ReplaySanitizerEngine.DefaultTimestamp)
         {
             return fileName.StartsWith(OutputPrefix, StringComparison.OrdinalIgnoreCase)
@@ -268,11 +281,26 @@ public static partial class ReplayLibrary
                 kind,
                 IsBusy(norm),
                 File.Exists(norm + ".json"),
-                head == null ? (ushort)0 : ReadContentId(head));
+                head == null ? (ushort)0 : ReadContentId(head),
+                info.LastWriteTimeUtc);
         }
         catch (Exception)
         {
             // 单文件消失或不可访问时跳过，不影响其余文件
+            return null;
+        }
+    }
+
+    /// <summary>读取文件当前的身份（大小 + 修改时间）；文件不存在或不可访问时返回 null。</summary>
+    public static ReplayFileStamp? TryGetStamp(string path)
+    {
+        try
+        {
+            var info = new FileInfo(NormalizePath(path));
+            return info.Exists ? new ReplayFileStamp(info.Length, info.LastWriteTimeUtc) : null;
+        }
+        catch (Exception)
+        {
             return null;
         }
     }
@@ -283,16 +311,21 @@ public static partial class ReplayLibrary
         {
             var norm = NormalizePath(path);
             byte[] bytes;
+            DateTime modified;
             using (var fs = new FileStream(norm, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
                 if (fs.Length > 512L * 1024 * 1024)
                     throw new ReplayException(ReplayErrorKind.NotReplay, "文件过大（超过 512 MB），不像 8 人本录像");
+                modified = File.GetLastWriteTimeUtc(norm);
                 bytes = new byte[fs.Length];
                 fs.ReadExactly(bytes);
             }
 
+            if (File.GetLastWriteTimeUtc(norm) != modified)
+                throw new ReplayException(ReplayErrorKind.Io, "读取期间录像文件被改动（可能正在写入），请稍后重试");
             var shaHex = Convert.ToHexStringLower(SHA256.HashData(bytes));
-            return new ReplaySnapshot(norm, bytes, shaHex, shaHex[..8], File.Exists(norm + ".json"));
+            return new ReplaySnapshot(norm, bytes, shaHex, shaHex[..8], File.Exists(norm + ".json"),
+                new ReplayFileStamp(bytes.Length, modified));
         }
         catch (ReplayException)
         {

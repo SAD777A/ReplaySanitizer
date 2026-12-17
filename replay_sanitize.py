@@ -24,15 +24,19 @@ def _int(text: str) -> int:
     return int(text, 0)
 
 
-def default_output(src: Path, data: bytes) -> Path:
-    """同目录下的匿名文件名，不保留原文件名中的副本名与日期时间。"""
-    return src.parent / f"sanitized_{hashlib.sha256(data).hexdigest()[:8]}.dat"
+DEBUG_SUFFIX = "_debug.dat"
+
+
+def default_output(src: Path, data: bytes, debug: bool = False) -> Path:
+    """同目录下的匿名文件名，不保留原文件名中的副本名与日期时间；排错输出强制带 _debug。"""
+    return src.parent / f"sanitized_{hashlib.sha256(data).hexdigest()[:8]}{DEBUG_SUFFIX if debug else '.dat'}"
 
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("src", help="输入 .dat（只读）")
-    ap.add_argument("dst", nargs="?", help="输出 .dat；省略时写到同目录 sanitized_<sha256 前 8 位>.dat")
+    ap.add_argument("dst", nargs="?", help="输出 .dat；省略时写到同目录 sanitized_<sha256 前 8 位>.dat"
+                                           "（带任一 --keep-world/cid/account/banner 时为 ..._debug.dat，显式路径也须以此结尾）")
     ap.add_argument("--dry-run", action="store_true", help="完整探测、脱敏与回扫并打印报告，但不写磁盘")
     ap.add_argument("--job-look", action="store_true", help="外观与装备替换为职业模板（含 ModelEquip / Banner / 玩家衍生 NPC）")
     ap.add_argument("--keep-race", action="store_true", help="配合 --job-look：保留种族/性别/体型/身高/部族")
@@ -64,17 +68,33 @@ def write_exclusive_atomic(dst: Path, content: bytes) -> None:
         except OSError as exc:
             if exc.errno in (errno.EEXIST,):
                 raise FileExistsError(f"输出文件已存在，拒绝覆盖：{dst}") from exc
-            # 个别不支持硬链接的文件系统（如 FAT32）回退：确认不存在再原子替换
-            if dst.exists():
-                raise FileExistsError(f"输出文件已存在，拒绝覆盖：{dst}") from exc
-            os.replace(tmp_path, dst)
-            tmp_path = None
+            _write_exclusive_fallback(dst, content)
     finally:
         if tmp_path is not None:
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+def _write_exclusive_fallback(dst: Path, content: bytes) -> None:
+    """不支持硬链接的文件系统（如 FAT32）回退：独占新建目标（已存在即失败，绝不覆盖），
+    写入失败时删除这份由本次新建的半截文件。"""
+    try:
+        fh = open(dst, "xb")
+    except FileExistsError as exc:
+        raise FileExistsError(f"输出文件已存在，拒绝覆盖：{dst}") from exc
+    try:
+        with fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        try:
+            dst.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -86,8 +106,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.keep_race and not args.job_look:
             raise ReplayError("--keep-race 需要配合 --job-look 使用")
+        debug = args.keep_world or args.keep_cid or args.keep_account or args.keep_banner
+        if debug and args.dst and not args.dst.lower().endswith(DEBUG_SUFFIX):
+            raise ReplayError(f"带 --keep-* 的排错输出含真实信息，输出文件名须以 {DEBUG_SUFFIX} 结尾")
         data = src.read_bytes()
-        dst = Path(args.dst) if args.dst else default_output(src, data)
+        dst = Path(args.dst) if args.dst else default_output(src, data, debug)
         if not args.dry_run:
             if dst.resolve() == src.resolve():
                 raise ReplayError("输出路径不能与输入相同")

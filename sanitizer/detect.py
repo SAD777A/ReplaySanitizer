@@ -9,13 +9,17 @@ import re
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import reduce
+from math import gcd
 
 from .format import (
     ARMOR_LEN, BANNER_ACCOUNT, BANNER_CID, BANNER_CUSTOMIZE, BANNER_LEN, BANNER_SLOT, BANNER_SLOTS,
-    COUNTDOWN_DEFAULT_ACCOUNT, COUNTDOWN_DEFAULT_CID, COUNTDOWN_DEFAULT_WORLD, CUSTOMIZE_LEN, DYE2_LEN, EQUIP_JOB,
+    COUNTDOWN_DEFAULT_ACCOUNT, COUNTDOWN_DEFAULT_CID, COUNTDOWN_DEFAULT_ENTITY, COUNTDOWN_DEFAULT_NAME,
+    COUNTDOWN_DEFAULT_WORLD, CUSTOMIZE_LEN, DYE2_LEN, EQUIP_JOB,
     EQUIP_LEN, NAME_FIELD, PARTY_DEFAULT_WORLD, PARTY_ID_LEN, SPAWN_ACCOUNT, SPAWN_ARMOR, SPAWN_CID,
     SPAWN_CURRENT_WORLD, SPAWN_CUSTOMIZE, SPAWN_DYE2, SPAWN_HOME_WORLD, SPAWN_JOB, SPAWN_MIN_LEN, SPAWN_NAME,
-    SPAWN_WEAPON_MAIN, SPAWN_WEAPON_OFF, Replay, ReplayError, Segment, d4, find_all, q8, read_cstr, u16, u64,
+    SPAWN_WEAPON_MAIN, SPAWN_WEAPON_OFF, PLAYER_OID_MAX, PLAYER_OID_MIN, Replay, ReplayError, Segment, d4, find_all,
+    q8, read_cstr, u16, u32, u64,
 )
 
 LATIN_NAME = re.compile(rb"[A-Z][a-z'\-]{1,14} [A-Z][a-z'\-]{1,14}")
@@ -197,14 +201,16 @@ def _intersect(sets: list[set[int]]) -> set[int]:
     return set.intersection(*sets) if sets else set()
 
 
-def probe_party(buf: bytes, seg: Segment, by_cid: dict[int, Player]) -> _PartyProbe | None:
+def probe_party(buf: bytes, seg: Segment, by_cid: dict[int, Player], stride: int | None = None) -> _PartyProbe | None:
+    """按已知 ContentId 命中位置推槽位布局；stride 省略时取命中间距的最大公约数，给定时须整除该值。"""
     body = bytes(buf[seg.offset:seg.end])
     hits = sorted((pos, cid) for cid in by_cid for pos in find_all(body, q8(cid)))
     if len(hits) < 2:
         return None
-    diffs = [b[0] - a[0] for a, b in zip(hits, hits[1:])]
-    stride = min(diffs)
-    if stride < PARTY_MIN_STRIDE or any(d % stride for d in diffs):
+    step = reduce(gcd, (b[0] - a[0] for a, b in zip(hits, hits[1:])))
+    if stride is None:
+        stride = step
+    if stride < PARTY_MIN_STRIDE or step % stride:
         return None
     cid_off = hits[0][0] % stride
     slots = seg.length // stride
@@ -234,15 +240,63 @@ def probe_party(buf: bytes, seg: Segment, by_cid: dict[int, Player]) -> _PartyPr
     return _PartyProbe(seg.length, stride, cid_off, name_off, frozenset(worlds))
 
 
+def _probe_party_all(buf: bytes, segs: list[Segment], by_cid: dict[int, Player],
+                     stride: int | None = None) -> list[_PartyProbe]:
+    return [pr for seg in segs if (pr := probe_party(buf, seg, by_cid, stride)) is not None]
+
+
+def _finer_party_slots_found(buf: bytes, segs: list[Segment], stride: int, cid_off: int, name_off: int,
+                             coarse: int) -> bool:
+    """按更细的 stride 切槽：所有 ContentId 非零的槽都必须带合法姓名，且至少有一个这样的槽不在 coarse 网格上。"""
+    found = False
+    for seg in segs:
+        for k in range(seg.length // stride):
+            s = seg.offset + k * stride
+            if not u64(buf, s + cid_off):
+                continue
+            name = read_cstr(buf, s + name_off)
+            if not name or not is_valid_name(name):
+                return False
+            found |= (k * stride) % coarse != 0
+    return found
+
+
+def _refine_party_stride(buf: bytes, segs: list[Segment], by_cid: dict[int, Player],
+                         probes: list[_PartyProbe]) -> list[_PartyProbe]:
+    """已知队员恰好隔槽排列时，命中间距是真实槽距的整数倍，中间的陌生队员槽会被跳过。
+    先把各段统一到槽距的最大公约数，再逐级尝试更细的约数：只有新增出来的槽里确有合法 ContentId + 姓名、
+    且所有非空槽都自洽时才采用。"""
+    stride = reduce(gcd, (pr.stride for pr in probes))
+    if any(pr.stride != stride for pr in probes):
+        regrid = _probe_party_all(buf, segs, by_cid, stride)
+        if len(regrid) != len(probes):
+            return probes  # 统一不了就保留原结果，交给后续一致性检查 fail-closed
+        probes = regrid
+    while True:
+        for finer in range(stride // 2, PARTY_MIN_STRIDE - 1, -1):
+            if stride % finer:
+                continue
+            cand = _probe_party_all(buf, segs, by_cid, finer)
+            offs = {(pr.cid_off, pr.name_off) for pr in cand}
+            if len(cand) != len(probes) or len(offs) != 1:
+                continue
+            cid_off, name_off = offs.pop()
+            if _finer_party_slots_found(buf, segs, finer, cid_off, name_off, stride):
+                probes, stride = cand, finer
+                break
+        else:
+            return probes
+
+
 def detect_party(buf: bytes, groups: dict[int, list[Segment]], spawn_op: int, by_cid: dict[int, Player],
                  override: int | None) -> PartyLayout | None:
     ops = [override] if override is not None else [op for op in groups if op != spawn_op]
     cands: dict[int, list[_PartyProbe]] = {}
     for op in ops:
-        probes = [pr for seg in groups.get(op, ()) if seg.length >= 2 * PARTY_MIN_STRIDE
-                  and (pr := probe_party(buf, seg, by_cid))]
+        segs = [seg for seg in groups.get(op, ()) if seg.length >= 2 * PARTY_MIN_STRIDE]
+        probes = _probe_party_all(buf, segs, by_cid)
         if probes:
-            cands[op] = probes
+            cands[op] = _refine_party_stride(buf, segs, by_cid, probes)
     if override is not None and not cands:
         raise ReplayError(f"--party-op {fmt_op(override)} 中找不到含已知 ContentId / 姓名的固定步长槽位")
     if not cands:
@@ -381,6 +435,29 @@ def _collect_known_actors(buf: bytes, groups: dict[int, list[Segment]], players:
     return actors
 
 
+def _add_countdown_shaped_actors(buf: bytes, groups: dict[int, list[Segment]], skip: set[int],
+                                 actors: dict[int, _KnownActor]) -> None:
+    """补充只出现在单人事件包里的陌生发起者：段内按默认 Countdown 布局同时具备非零 AccountId、非零 ContentId、
+    玩家 EntityId 与合法姓名时，视为已知角色，让后续探测能识别并脱敏该 opcode。
+    ContentId 须超过 32 位（真实值形如 0x0040_xxxx_xxxx_xxxx），避免把小整数误当身份全局替换。"""
+    for op in sorted(groups):
+        if op in skip:
+            continue
+        for seg in groups[op]:
+            if seg.length < COUNTDOWN_DEFAULT_NAME + 3:
+                continue
+            b = seg.offset
+            acc, cid = u64(buf, b + COUNTDOWN_DEFAULT_ACCOUNT), u64(buf, b + COUNTDOWN_DEFAULT_CID)
+            oid = u32(buf, b + COUNTDOWN_DEFAULT_ENTITY)
+            if not acc or cid <= 0xFFFFFFFF or cid in actors or not PLAYER_OID_MIN <= oid < PLAYER_OID_MAX:
+                continue
+            name = read_cstr(buf, b + COUNTDOWN_DEFAULT_NAME, min(NAME_FIELD, seg.length - COUNTDOWN_DEFAULT_NAME))
+            if not name or not is_valid_name(name):
+                continue
+            world = u16(buf, b + COUNTDOWN_DEFAULT_WORLD)
+            actors[cid] = _KnownActor(cid, name, acc, oid, frozenset({world}) if world else frozenset())
+
+
 def _probe_world_packet(buf: bytes, seg: Segment, actors: dict[int, _KnownActor]) -> _WorldPacketProbe | None:
     if seg.length < 32:
         return None
@@ -481,5 +558,6 @@ def detect_layout(buf: bytes, replay: Replay, overrides: OpcodeOverrides = Opcod
     if equip_op is not None:
         skip.add(equip_op)
     actors = _collect_known_actors(buf, groups, players, party)
+    _add_countdown_shaped_actors(buf, groups, skip, actors)
     world_packets = detect_world_packets(buf, groups, skip, actors)
     return Layout(spawn_op, players, party, banner_op, equip_op, world_packets)

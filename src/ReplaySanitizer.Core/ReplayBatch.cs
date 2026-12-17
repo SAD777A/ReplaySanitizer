@@ -52,12 +52,14 @@ public static class ReplayBatch
     /// <param name="outputFolder">输出文件夹；null 表示写到原录像所在文件夹。</param>
     /// <param name="dutyNameOf">按 ContentFinderCondition 行号取副本名，可为 null。</param>
     /// <param name="ct">取消令牌：写出前最后检查一次，开始写出后不再中断。</param>
+    /// <param name="expected">勾选时看到的文件身份；给定且与实际读到的不一致时跳过，不导出未经确认的新录像。</param>
     public static BatchItemResult ProcessOne(
         string sourcePath,
         string preset,
         string? outputFolder,
         Func<ushort, string?>? dutyNameOf,
-        CancellationToken ct)
+        CancellationToken ct,
+        ReplayFileStamp? expected = null)
     {
         try
         {
@@ -76,6 +78,10 @@ public static class ReplayBatch
 
             var snapshot = ReplayLibrary.ReadSnapshot(sourcePath);
             ct.ThrowIfCancellationRequested();
+
+            // 录像槽可能在勾选后被新录像覆盖：只处理用户勾选时看到的那一份
+            if (expected is { } stamp && snapshot.Stamp != stamp)
+                return new BatchItemResult(BatchItemStatus.Skipped, "changed", "文件在勾选后有变动（可能被新录像覆盖），已跳过，请刷新后重新确认");
 
             // 以快照字节为准再判一次，防止读取间隙文件被替换
             skip = SkipByKind(ReplayLibrary.Classify(fileName, snapshot.Bytes));

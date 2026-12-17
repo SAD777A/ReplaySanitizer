@@ -269,6 +269,46 @@ public sealed class ReplaySanitizerCoreTests
     }
 
     [Fact]
+    public void Countdown_OnlyStrangerInitiator_IsDetectedAndSanitized()
+    {
+        // 倒数只由既不在 PlayerSpawn 也不在 PartyList 的陌生人发起时，仍须识别该 opcode 并脱敏其身份与 World
+        var players = MakePlayers();
+        var stranger = MakePlayer(9, "Lone Stranger", 33);
+        var data = MakeReplay(players, extra: new[]
+        {
+            (CountdownOp, 1200U, players[0].Oid, CountdownBody(stranger, 10)),
+        });
+
+        var (output, report) = ReplaySanitizerEngine.Sanitize(data, new SanitizeOptions(World: 66));
+        Assert.Equal(new[] { CountdownOp }, report.Layout.WorldPackets.Select(wp => wp.Opcode).ToArray());
+        AssertAbsent(output, stranger.Name, ReplayFormat.Q8(stranger.Cid), ReplayFormat.Q8(stranger.Account));
+        var cdSeg = ReplayFormat.ParseReplay(output).Segments.Single(s => s.Opcode == CountdownOp);
+        Assert.Equal((ushort)66, ReplayFormat.U16(output, cdSeg.Offset + 0x14));
+    }
+
+    [Fact]
+    public void Party_InterleavedStrangers_UseTrueStride()
+    {
+        // 已知队员恰好占偶数槽、陌生队员占奇数槽时，命中间距是真实槽距的 2 倍；不能因此漏掉奇数槽
+        var known = MakePlayers().Take(4).ToArray();
+        var strangers = new[] { "Ivy North", "Jack South", "Kim East", "Leo West" }
+            .Select((n, k) => MakePlayer(10 + k, n, 33)).ToArray();
+        var members = known.Zip(strangers, (a, b) => new[] { a, b }).SelectMany(x => x).ToArray();
+        var data = MakeReplay(known, partyMembers: members);
+
+        var layout = ReplayDetector.DetectLayout(data, ReplayFormat.ParseReplay(data));
+        Assert.Equal((456, 8), (layout.Party!.Stride, layout.Party.Slots));
+        var (output, report) = ReplaySanitizerEngine.Sanitize(data, new SanitizeOptions(World: 55));
+        AssertAbsent(output, strangers.Select(s => s.Name).Concat(strangers.Select(s => ReplayFormat.Q8(s.Cid))).ToArray());
+        Assert.Equal(8, report.Names);
+        foreach (var seg in ReplayFormat.ParseReplay(output).Segments.Where(s => s.Opcode == PartyOp))
+        {
+            for (var k = 0; k < 8; k++)
+                Assert.Equal((ushort)55, ReplayFormat.U16(output, seg.Offset + (k * 456) + 0x50));
+        }
+    }
+
+    [Fact]
     public void Countdown_PartyOnlyInitiator_IsSanitized_P0_1b()
     {
         var players = MakePlayers();
@@ -598,6 +638,13 @@ public sealed class ReplaySanitizerCoreTests
         Assert.Equal(ReplayFileKind.Sanitized, ReplayLibrary.Classify("sanitized_12345678_share.dat", sanitized));
         Assert.Equal(ReplayFileKind.Sanitized, ReplayLibrary.Classify("renamed.dat", sanitized));
         Assert.Equal(ReplayFileKind.DebugOutput, ReplayLibrary.Classify("sanitized_12345678_share_debug.dat", debugOut));
+
+        // 排错输出写入专用时间，即使被改名（或由旧版 CLI 写成 sanitized_<hash>.dat）也不会被标成已脱敏
+        Assert.Equal(ReplaySanitizerEngine.DebugTimestamp, ReplayFormat.U32(debugOut, ReplayFormat.HdrTimestamp));
+        Assert.Equal(ReplayFileKind.DebugOutput, ReplayLibrary.Classify("sanitized_12345678.dat", debugOut));
+        var (debugCustomTs, _) = ReplaySanitizerEngine.Sanitize(original, new SanitizeOptions(KeepWorld: true, Timestamp: 1700000000));
+        Assert.Equal(1700000000U, ReplayFormat.U32(debugCustomTs, ReplayFormat.HdrTimestamp));
+        Assert.Equal(ReplayFileKind.Original, ReplayLibrary.Classify("x.dat", debugCustomTs));
         Assert.Equal(ReplayFileKind.NotReplay, ReplayLibrary.Classify("x.dat", new byte[ReplayFormat.HeaderSize]));
         Assert.Equal(ReplayFileKind.NotReplay, ReplayLibrary.Classify("x.dat", original.AsSpan(0, 16)));
         Assert.Equal((ushort)295, ReplayLibrary.ReadContentId(original));
@@ -695,6 +742,14 @@ public sealed class ReplaySanitizerCoreTests
             Assert.Equal(BatchItemStatus.Skipped, skip.Status);
             Assert.Equal("already_sanitized", skip.Code);
 
+            // 勾选后录像槽被覆盖（身份戳不符）时跳过，不导出未经确认的新内容
+            var seen = ReplayLibrary.TryGetStamp(good)!.Value;
+            Assert.Equal(seen, ReplayLibrary.ReadSnapshot(good).Stamp);
+            var stale = seen with { ModifiedUtc = seen.ModifiedUtc.AddMinutes(-5) };
+            var changed = ReplayBatch.ProcessOne(good, "anon", outDir, Duty, ct, stale);
+            Assert.Equal(BatchItemStatus.Skipped, changed.Status);
+            Assert.Equal("changed", changed.Code);
+
             var idOnly = ReplayBatch.ProcessOne(good, "idonly", outDir, Duty, ct);
             Assert.Equal(BatchItemStatus.Failed, idOnly.Status);
             Assert.Equal("invalid_args", idOnly.Code);
@@ -708,7 +763,7 @@ public sealed class ReplaySanitizerCoreTests
             Assert.Empty(Directory.GetFiles(tmpDir, "sanitized_*"));
 
             // 安全文案里不出现路径或原始姓名
-            foreach (var r in new[] { ok, again, bad, skip, idOnly, cancelled })
+            foreach (var r in new[] { ok, again, bad, skip, changed, idOnly, cancelled })
             {
                 Assert.DoesNotContain(tmpDir, r.Message, StringComparison.OrdinalIgnoreCase);
                 foreach (var p in players)

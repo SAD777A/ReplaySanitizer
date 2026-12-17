@@ -19,6 +19,12 @@ public sealed record SanitizeOptions(
     OpcodeOverrides? Overrides = null)
 {
     public bool AnyDebugKeep => this.KeepWorld || this.KeepCid || this.KeepAccount || this.KeepBanner;
+
+    /// <summary>实际写入文件头的时间：排错输出沿用默认时间时改用 <see cref="ReplaySanitizerEngine.DebugTimestamp"/>。</summary>
+    public uint HeaderTimestamp =>
+        this.AnyDebugKeep && this.Timestamp == ReplaySanitizerEngine.DefaultTimestamp
+            ? ReplaySanitizerEngine.DebugTimestamp
+            : this.Timestamp;
 }
 
 public sealed record SameJobEntry(string Label, byte? DyeId, string? DyeName);
@@ -51,6 +57,9 @@ public static partial class ReplaySanitizerEngine
     public static readonly ulong[] FakePartyIds = { 0x0001000000000001UL, 0x0001000000000002UL };
     public const ushort DefaultWorld = 40;
     public const uint DefaultTimestamp = 1767225600U; // 2026-01-01 00:00:00 UTC
+
+    /// <summary>排错输出（保留任一真实信息）使用默认时间时改写为此值，便于仅凭文件头把它和可分享输出区分开。</summary>
+    public const uint DebugTimestamp = DefaultTimestamp + 1;
 
     [GeneratedRegex(@"(?<![A-Za-z'\-])[A-Z][a-z'\-]{1,14} [A-Z][a-z'\-]{1,14}(?=\x00)", RegexOptions.CultureInvariant)]
     private static partial Regex LatinNameRegex();
@@ -528,7 +537,7 @@ public static partial class ReplaySanitizerEngine
             replacement.CopyTo(output, pos);
 
         // 7. 文件头
-        BinaryPrimitives.WriteUInt32LittleEndian(output.AsSpan(ReplayFormat.HdrTimestamp, 4), options.Timestamp);
+        BinaryPrimitives.WriteUInt32LittleEndian(output.AsSpan(ReplayFormat.HdrTimestamp, 4), options.HeaderTimestamp);
         BinaryPrimitives.WriteUInt64LittleEndian(output.AsSpan(ReplayFormat.HdrLocalCid, 8), 0UL);
 
         // 8. fail-closed 多层回扫
@@ -623,7 +632,7 @@ public static partial class ReplaySanitizerEngine
 
         if (!whole.AsSpan(0, ReplayFormat.Magic.Length).SequenceEqual(ReplayFormat.Magic)
             || ReplayFormat.U64(whole, ReplayFormat.HdrLocalCid) != 0
-            || ReplayFormat.U32(whole, ReplayFormat.HdrTimestamp) != options.Timestamp)
+            || ReplayFormat.U32(whole, ReplayFormat.HdrTimestamp) != options.HeaderTimestamp)
         {
             problems.Add("文件头 localCID / timestamp 未按预期改写");
         }

@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT))
 import replay_sanitize  # noqa: E402
 import replay_scan  # noqa: E402
 from sanitizer.core import (  # noqa: E402
-    FAKE_PARTY_IDS, SanitizeOptions, fake_name, sanitize,
+    DEBUG_TIMESTAMP, DEFAULT_TIMESTAMP, FAKE_PARTY_IDS, SanitizeOptions, fake_name, sanitize,
 )
 from sanitizer.detect import OpcodeOverrides, detect_layout, is_valid_name  # noqa: E402
 from sanitizer.format import (  # noqa: E402
@@ -561,6 +561,11 @@ class SanitizeTests(unittest.TestCase):
         self.assertIsNone(report.cid_hits)
         self.assertIsNone(report.world_fields)
         self.assertIsNone(report.banner_slots)
+        # 排错输出写入专用时间，仅凭文件头即可与可分享输出区分
+        self.assertEqual(parse_replay(out).header.timestamp, DEBUG_TIMESTAMP)
+        self.assertEqual(parse_replay(sanitize(data)[0]).header.timestamp, DEFAULT_TIMESTAMP)
+        custom, _ = sanitize(data, SanitizeOptions(keep_world=True, timestamp=1700000000))
+        self.assertEqual(parse_replay(custom).header.timestamp, 1700000000)
 
     def test_keep_banner_with_job_look_still_anonymizes_face(self) -> None:
         players = make_players()
@@ -752,6 +757,31 @@ class SanitizeTests(unittest.TestCase):
         self.assertEqual(report.world_packet_segments, 1)
         self.assertEqual(u16(out, segs_of(out, COUNTDOWN_OP)[0].offset + 0x14), 66)
 
+    def test_countdown_only_stranger_initiator_sanitized(self) -> None:
+        # 倒数只由既不在 PlayerSpawn 也不在 PartyList 的陌生人发起时，仍须识别该 opcode 并脱敏其身份与 World
+        players = make_players()
+        stranger = make_player(9, b"Lone Stranger", 33)
+        extra = [(COUNTDOWN_OP, 1200, players[0].oid, countdown_body(stranger, secs=10))]
+        out, report = sanitize(make_replay(players, extra=extra), SanitizeOptions(world=66))
+        self.assertEqual([wp.opcode for wp in report.layout.world_packets], [COUNTDOWN_OP])
+        self.assert_absent(out, [stranger.name, q8(stranger.cid), q8(stranger.account)])
+        self.assertEqual(u16(out, segs_of(out, COUNTDOWN_OP)[0].offset + 0x14), 66)
+
+    def test_party_interleaved_strangers_use_true_stride(self) -> None:
+        # 已知队员恰好占偶数槽、陌生队员占奇数槽时，命中间距是真实槽距的 2 倍；不能因此漏掉奇数槽
+        known = make_players()[:4]
+        strangers = [make_player(10 + k, n, 33) for k, n in
+                     enumerate([b"Ivy North", b"Jack South", b"Kim East", b"Leo West"])]
+        members = [m for pair in zip(known, strangers) for m in pair]
+        data = make_replay(known, party_members=members)
+        layout = detect_layout(data, parse_replay(data))
+        self.assertEqual((layout.party.stride, layout.party.slots), (456, 8))
+        out, report = sanitize(data, SanitizeOptions(world=55))
+        self.assert_absent(out, [s.name for s in strangers] + [q8(s.cid) for s in strangers])
+        self.assertEqual(report.names, 8)
+        for seg in segs_of(out, PARTY_OP):
+            self.assertEqual([u16(out, seg.offset + k * 456 + 0x50) for k in range(8)], [55] * 8)
+
     def test_countdown_conflicting_world_fails_closed(self) -> None:
         # P0-2：Countdown 跨段 World 冲突（交集为空）不得静默跳过，须 fail-closed 中止
         players = make_players()
@@ -827,6 +857,29 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("拒绝覆盖", err)
         self.assertEqual(dst.read_bytes(), written)
+
+    def test_debug_output_always_marked(self) -> None:
+        code, _, err = run_cli(replay_sanitize.main, [str(self.src), "--keep-account"])
+        self.assertEqual(code, 0, err)
+        dst = replay_sanitize.default_output(self.src, self.data, debug=True)
+        self.assertRegex(dst.name, r"^sanitized_[0-9a-f]{8}_debug\.dat$")
+        self.assertTrue(dst.exists())
+        self.assertFalse(replay_sanitize.default_output(self.src, self.data).exists())
+        # 显式路径不以 _debug.dat 结尾时拒绝写出
+        code, _, err = run_cli(replay_sanitize.main, [str(self.src), str(self.dir / "share.dat"), "--keep-world"])
+        self.assertEqual(code, 1)
+        self.assertIn("_debug.dat", err)
+        self.assertFalse((self.dir / "share.dat").exists())
+
+    def test_exclusive_fallback_never_overwrites(self) -> None:
+        dst = self.dir / "taken.dat"
+        dst.write_bytes(b"keep me")
+        with self.assertRaises(FileExistsError):
+            replay_sanitize._write_exclusive_fallback(dst, b"new")
+        self.assertEqual(dst.read_bytes(), b"keep me")
+        fresh = self.dir / "fresh.dat"
+        replay_sanitize._write_exclusive_fallback(fresh, b"new")
+        self.assertEqual(fresh.read_bytes(), b"new")
 
     def test_dry_run_writes_nothing(self) -> None:
         code, out, _ = run_cli(replay_sanitize.main, [str(self.src), "--dry-run", "--job-look"])

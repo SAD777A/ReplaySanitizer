@@ -96,6 +96,8 @@ public static class ReplayFormat
     public const int CountdownDefaultAccount = 0x00;
     public const int CountdownDefaultCid = 0x08;
     public const int CountdownDefaultWorld = 0x14;
+    public const int CountdownDefaultEntity = 0x10;
+    public const int CountdownDefaultName = 0x1B;
 
     public static ReplayHeader ParseHeader(ReadOnlySpan<byte> buf)
     {
